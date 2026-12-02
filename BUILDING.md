@@ -39,7 +39,18 @@ by complete relative path, unless the downloads' `hot_update_list.json` is older
 than the installed one: after a game update the game replaces them instead of
 loading them. A root's list names its current files. Bundles are identified by
 logical path, without the content tag the game adds to most file names since
-26-11-22 (`avatar_hub.ac3494.ab` is `avatar_hub.ab`). It covers `chararts`, `skinpack`, `charpack`,
+26-11-22 (`avatar_hub.ac3494.ab` is `avatar_hub.ab`).
+
+The game's resource manifest (the `.idx` its list names: a FlatBuffer after a
+128-byte signature) gives the asset paths each bundle holds, the same paths as
+the bundle's own containers, which do not change when a bundle is renamed or
+repacked. Builds record them per bundle in `bundle-index.json` (`assets`), and
+conversions write them to `.qaqr-resources.json` (`bundleAssets`). When a Mod's
+bundle is gone, those paths, or a manifest the game kept from before the update,
+lead to the one bundle that now holds them. That bundle is then also read as the
+former one: only the objects those assets load, named after the former bundle,
+so Mod files keep their names. Assets scattered over several bundles are not
+followed. Discovery covers `chararts`, `skinpack`, `charpack`,
 `arts/dynchars` (including outfit suffixes), and operator texture dependencies.
 Dynamic portraits, entrances, special illustrations and multiple atlas pages
 follow their actual prefab, skeleton and material references. Same-named assets

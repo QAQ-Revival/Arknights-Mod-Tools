@@ -339,6 +339,55 @@ class ScopedReload(unittest.TestCase):
             finally:
                 _bundle_index.cache_clear()
 
+    def test_a_bundle_the_game_moved_is_read_under_its_former_name(self):
+        from manifest_fixture import write_root
+        from pc_layout import _listing, _manifest
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game = root / 'game/Arknights.exe'
+            game.parent.mkdir()
+            game.write_bytes(b'never executed')
+            installed = game.parent / 'Arknights_Data/StreamingAssets/AB/Windows'
+            write_root(installed, '26-12-01', ['pkgrps/avg_pack_0.c0ffee.ab'], [('dyn/avg/characters/avg_1_demo.prefab', 0)])
+            original = installed / 'pkgrps/avg_pack_0.c0ffee.ab'
+            source, cache = root / 'resources', root / 'cache'
+            (source / 'mod').mkdir(parents=True)
+            resource = source / 'mod/avg_1_demo__texture_1$1.png'
+            resource.write_bytes(b'pixels')
+            # The Mod was made for avg_1_demo.ab and remembers the asset it held.
+            (source / 'mod/.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [
+                {'file': resource.name, 'target': resource.name, 'bundle': 'avg/characters/avg_1_demo.ab'}],
+                'bundleAssets': {'avg/characters/avg_1_demo.ab': ['dyn/avg/characters/avg_1_demo.prefab']}}))
+            seen = []
+            class Read(Exception):
+                pass
+            def records(file, return_env=False, aliases=()):
+                seen.append((file.name, list(aliases)))
+                raise Read()
+            try:
+                with patch('bundle_builder.bundle_records', records):
+                    with self.assertRaises(Read):
+                        build_bundles({'source': str(source), 'gamePath': str(game), 'output': str(root / 'fresh')})
+                self.assertEqual(seen, [('avg_pack_0.c0ffee.ab', [('avg_1_demo', frozenset({'dyn/avg/characters/avg_1_demo.prefab'}))])])
+                replacement = cache / 'bundles/pkgrps/avg_pack_0.ab'
+                replacement.parent.mkdir(parents=True)
+                replacement.write_bytes(b'generated')
+                (cache / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': [{
+                    'logical': 'pkgrps/avg_pack_0.ab', 'source': original.relative_to(game.parent).as_posix(),
+                    'replacement': 'bundles/pkgrps/avg_pack_0.ab', 'sourceSha256': digest(original), 'replacementSha256': digest(replacement),
+                    'inputs': ['mod/' + resource.name], 'resources': [resource.name],
+                    'inputFingerprint': input_fingerprint([{'file': resource, 'key': normalized(resource.name)}], source, digest, set())}]}))
+                with patch('bundle_builder.bundle_records', side_effect=AssertionError('rebuild required')):
+                    result = build_bundles({'source': str(source), 'gamePath': str(game), 'output': str(root / 'reused'), 'cacheDirectory': str(str(cache))})
+                (entry,) = result['bundles']
+                self.assertEqual(entry['logical'], 'pkgrps/avg_pack_0.ab')
+                # The next update finds it again from either name.
+                self.assertEqual(entry['assets'], {'pkgrps/avg_pack_0.ab': ['dyn/avg/characters/avg_1_demo.prefab'], 'avg/characters/avg_1_demo.ab': ['dyn/avg/characters/avg_1_demo.prefab']})
+            finally:
+                _bundle_index.cache_clear()
+                _listing.cache_clear()
+                _manifest.cache_clear()
+
 
 if __name__ == '__main__':
     unittest.main()

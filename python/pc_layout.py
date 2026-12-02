@@ -1,6 +1,7 @@
 """PC resource paths, with downloaded bundles taking precedence over install data."""
 import json
 import re
+import struct
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -25,8 +26,9 @@ def logical_stem(file):
 
 @lru_cache(maxsize=4)
 def _listing(root_value):
-    """The version of a root's hot update list and its bundle file names by
-    logical path, or None when the root has no readable list."""
+    """The version of a root's hot update list, its bundle file names by
+    logical path and its resource manifest name, or None when the root has no
+    readable list."""
     try:
         data = json.loads((Path(root_value) / HOT_UPDATE_LIST).read_text(encoding='utf-8'))
         names = {}
@@ -34,9 +36,99 @@ def _listing(root_value):
             name = info['name']
             if name.lower().endswith('.ab'):
                 names[logical_path(name).casefold()] = name.casefold()
-        return str(data['versionId']), names
+        manifest = data.get('manifestName')
+        return str(data['versionId']), names, manifest if isinstance(manifest, str) and re.fullmatch(r'[0-9a-f]{32}\.idx', manifest) else None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def read_manifest(data):
+    """Bundle asset paths from the game's resource manifest (Torappu
+    ResourceManifest, a FlatBuffer after a 128-byte signature): each logical
+    bundle with the asset paths it holds."""
+    buf = memoryview(data)[128:]
+    def u32(position):
+        return struct.unpack_from('<I', buf, position)[0]
+    def field(table, slot):
+        vtable = table - struct.unpack_from('<i', buf, table)[0]
+        offset = 4 + 2 * slot
+        return struct.unpack_from('<H', buf, vtable + offset)[0] if offset < struct.unpack_from('<H', buf, vtable)[0] else 0
+    def string(table, slot):
+        offset = field(table, slot)
+        if not offset:
+            return None
+        position = table + offset + u32(table + offset)
+        return bytes(buf[position + 4:position + 4 + u32(position)]).decode('utf-8')
+    def tables(table, slot):
+        offset = field(table, slot)
+        if not offset:
+            return []
+        position = table + offset + u32(table + offset)
+        return [position + 4 + 4 * index + u32(position + 4 + 4 * index) for index in range(u32(position))]
+    root = u32(0)
+    bundles = [string(table, 0) for table in tables(root, 1)]
+    assets = {}
+    for table in tables(root, 2):
+        offset = field(table, 1)
+        index = struct.unpack_from('<i', buf, table + offset)[0] if offset else 0
+        path = string(table, 3)
+        if path and 0 <= index < len(bundles) and bundles[index]:
+            logical = logical_path(bundles[index])
+            assets.setdefault(logical.casefold(), (logical, []))[1].append(path)
+    return assets
+
+
+@lru_cache(maxsize=4)
+def _manifest(root_value):
+    listing = _listing(root_value)
+    if not listing or not listing[2]:
+        return None
+    try:
+        file = checked_file(Path(root_value), listing[2])
+        if file.stat().st_size > 256 * 1024 * 1024:
+            return None
+        return read_manifest(file.read_bytes())
+    except (OSError, ValueError, struct.error, UnicodeDecodeError, IndexError):
+        return None  # Without it, bundles are only found by name.
+
+
+def bundle_assets(roots):
+    """Each logical bundle in the game's current manifest, by its casefolded
+    path, as (logical path, asset paths); None without a readable manifest."""
+    for root in roots:
+        manifest = _manifest(str(root))
+        if manifest is not None:
+            return manifest
+    return None
+
+
+def earlier_bundle_assets(roots):
+    """Asset paths by logical bundle from a manifest the game kept from before
+    an update: the downloads that game_roots no longer uses."""
+    downloaded = Path(roots[-1]).parents[2] / 'PersistentData/Bundles'
+    if any(Path(root) == downloaded for root in roots):
+        return {}
+    return _manifest(str(downloaded)) or {}
+
+
+def relocations(roots, bundles, remembered):
+    """For each logical bundle the game no longer has, the one bundle that now
+    holds every asset it held, with those assets. remembered maps a logical
+    bundle to its earlier asset paths."""
+    current = bundle_assets(roots)
+    if not current:
+        return {}
+    owner = {path.casefold(): logical for logical, paths in current.values() for path in paths}
+    moved = {}
+    for bundle in bundles:
+        if bundle.casefold() in current:
+            continue
+        paths = {path.casefold() for path in remembered.get(bundle.casefold(), ())}
+        # Assets the update removed are left to the resource checks that follow.
+        targets = {owner[path] for path in paths if path in owner}
+        if len(targets) == 1:
+            moved[bundle] = (next(iter(targets)), frozenset(paths))
+    return moved
 
 
 def _listed(root, relative):
@@ -204,6 +296,12 @@ def read_bindings(root, *, max_manifests=1000):
         data = json.loads(manifest.read_text(encoding='utf-8'))
         if data.get('schemaVersion') != 1 or not isinstance(data.get('resources'), list) or len(data['resources']) > 20000:
             raise ValueError('Invalid resource manifest')
+        # Optional: the game asset paths each bundle held when the Mod was made,
+        # which find the bundle again if a game update moves those assets.
+        assets = data.get('bundleAssets', {})
+        if not isinstance(assets, dict):
+            raise ValueError('Invalid resource manifest')
+        assets = {str(key).casefold(): value for key, value in assets.items()}
         for item in data['resources']:
             file = checked_file(manifest.parent, item['file'])
             bundle = relative_path(item['bundle'])
@@ -213,4 +311,7 @@ def read_bindings(root, *, max_manifests=1000):
             if not file.is_file() or file in bindings:
                 raise ValueError('Missing or duplicate resource binding')
             bindings[file] = {'bundle': bundle, 'target': target}
+            paths = assets.get(bundle.casefold())
+            if isinstance(paths, list) and 0 < len(paths) <= 10000 and all(isinstance(path, str) and path for path in paths):
+                bindings[file]['assets'] = paths
     return bindings

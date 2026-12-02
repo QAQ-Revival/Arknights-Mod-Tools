@@ -2,14 +2,27 @@ import os,sys,tempfile,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(os.environ.get('QAQR_ARKNIGHTS_TOOLS',Path(__file__).resolve().parents[1]))/'python'))
 import json
-from pc_layout import current_bundles,game_roots,requested_bundles,_bundle_index,_listing
+from manifest_fixture import write_root
+from pc_layout import bundle_assets,current_bundles,earlier_bundle_assets,game_roots,relocations,requested_bundles,_bundle_index,_listing,_manifest
 class Paths(unittest.TestCase):
  def setUp(self):
   base=Path(os.environ.get('QAQR_TEST_TMP',tempfile.gettempdir())).resolve()
   self.temp=tempfile.TemporaryDirectory(dir=base);self.root=Path(self.temp.name)
   assert self.root.resolve().is_relative_to(base)
   self.roots=[self.root/'download',self.root/'installed']
- def tearDown(self):self.temp.cleanup();_bundle_index.cache_clear();_listing.cache_clear()
+ def tearDown(self):self.temp.cleanup();_bundle_index.cache_clear();_listing.cache_clear();_manifest.cache_clear()
+ def test_assets_that_moved_lead_to_the_bundle_holding_them_now(self):
+  exe=self.root/'Arknights.exe';exe.write_bytes(b'');data=self.root/'Arknights_Data'
+  downloaded,installed=data/'PersistentData/Bundles',data/'StreamingAssets/AB/Windows'
+  # Before the update each operator had its own bundle; now one pack holds both, and a third asset went elsewhere.
+  write_root(downloaded,'26-11-13',['avg/characters/avg_1_demo.ab','avg/characters/avg_2_demo.ab'],[('dyn/avg/characters/avg_1_demo.prefab',0),('dyn/avg/characters/avg_2_demo.prefab',1),('dyn/avg/characters/avg_2_extra.prefab',1)],files=False)
+  write_root(installed,'26-11-22',['pkgrps/avg_pack_0.c0ffee.ab','pkgrps/avg_pack_1.beef00.ab'],[('dyn/avg/characters/avg_1_demo.prefab',0),('dyn/avg/characters/avg_2_demo.prefab',0),('dyn/avg/characters/avg_2_extra.prefab',1)])
+  roots=game_roots(str(exe));self.assertEqual(roots,[installed])
+  self.assertEqual(bundle_assets(roots)['pkgrps/avg_pack_0.ab'],('pkgrps/avg_pack_0.ab',['dyn/avg/characters/avg_1_demo.prefab','dyn/avg/characters/avg_2_demo.prefab']))
+  remembered={key:paths for key,(_,paths) in earlier_bundle_assets(roots).items()}
+  moved=relocations(roots,['avg/characters/avg_1_demo.ab','avg/characters/avg_2_demo.ab','pkgrps/avg_pack_1.ab'],remembered)
+  self.assertEqual(moved,{'avg/characters/avg_1_demo.ab':('pkgrps/avg_pack_0.ab',frozenset({'dyn/avg/characters/avg_1_demo.prefab'}))})
+  self.assertEqual(requested_bundles(roots,['pkgrps/avg_pack_0.ab'])[0][1],installed/'pkgrps/avg_pack_0.c0ffee.ab')
  def file(self,root,relative):
   file=root/relative;file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(b'test');return file
  def listing(self,root,version,names):

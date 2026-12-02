@@ -15,7 +15,7 @@ import UnityPy
 from UnityPy.enums import CompressionFlags
 from UnityPy.helpers import CompressionHelper
 from lz4ak import decompress_lz4ak
-from pc_layout import CHARACTER, RESOURCE_MANIFEST, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
+from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
 
 CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
 MAX_BUNDLE = 512 * 1024 * 1024
@@ -49,7 +49,29 @@ def source_files(root, *, max_files=20000):
     return sorted(files)
 
 
-def bundle_records(file, return_env=False):
+def _views(env, file, aliases):
+    """Each serialized file of a bundle as itself, then as each bundle a Mod was
+    made for whose assets moved into it: only the objects those assets load,
+    named after that bundle."""
+    for asset in env.assets:
+        yield asset, logical_stem(file), asset.objects
+        for stem, paths in aliases:
+            allowed = set()
+            for obj in asset.objects.values():
+                if obj.type.name != 'AssetBundle':
+                    continue
+                data = obj.read()
+                allowed.add(obj.path_id)
+                for container, info in data.m_Container:
+                    if container.casefold() in paths:
+                        allowed.add(info.asset.m_PathID)
+                        allowed.update(pointer.m_PathID for pointer in data.m_PreloadTable[info.preloadIndex:info.preloadIndex + info.preloadSize] if pointer.m_FileID == 0)
+            if len(allowed) > 1:
+                yield asset, stem, {oid: obj for oid, obj in asset.objects.items() if oid in allowed}
+
+
+def bundle_records(file, return_env=False, aliases=()):
+    """aliases: (stem, casefolded asset paths) of bundles that moved into this one."""
     if file.stat().st_size > MAX_BUNDLE:
         raise ValueError("Bundle exceeds 512 MiB")
     # Loading bytes keeps UnityPy dependency resolution within the supplied AB.
@@ -57,8 +79,8 @@ def bundle_records(file, return_env=False):
     records = []
     platforms = sorted({int(asset.target_platform) for asset in env.assets})
     skipped = []
-    for asset in env.assets:
-        objects = asset.objects
+    for asset, naming, objects in _views(env, file, aliases):
+        first_record = len(records)
         trees = {}
         contexts = {}
         material_refs = {}
@@ -207,7 +229,7 @@ def bundle_records(file, return_env=False):
                 add(*item)
         # Dynamic packages also contain independent effect textures. Keep them
         # explicitly scoped to their bundle, rather than matching global names.
-        used = {id(record['object']) for record in records}
+        used = {id(record['object']) for record in records[first_record:]}
         textures_by_name = {}
         for obj in objects.values():
             if obj.type.name == 'Texture2D' and id(obj) not in used:
@@ -227,7 +249,7 @@ def bundle_records(file, return_env=False):
                 # depending on object order or version-specific numeric IDs.
                 label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', obj.read().m_Name).rstrip('. ')
                 suffix = '__binding_' + signature if len(same_name) > 1 else ''
-                add(obj, logical_stem(file) + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
+                add(obj, naming + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
     unique = {}
     ambiguous = set()
     for record in records:
@@ -309,7 +331,13 @@ def export_selected(request, plans, payloads, requires_selection=False):
         target.write_bytes(data)
     scoped = [{'file': plan['target'], 'bundle': plan['bundle'], 'target': plan['resource']} for plan in plans if plan['id'] in selected_ids and plan['bundle']]
     if scoped:
-        (output / RESOURCE_MANIFEST).write_text(json.dumps({'schemaVersion': 1, 'resources': scoped}, ensure_ascii=False, indent=2), encoding='utf-8')
+        manifest = {'schemaVersion': 1, 'resources': scoped}
+        # The game assets each bundle holds now find it again if an update moves them.
+        known = bundle_assets(game_roots(request['gamePath'])) if request.get('gamePath') else None
+        assets = {known[item['bundle'].casefold()][0]: known[item['bundle'].casefold()][1] for item in scoped if known and item['bundle'].casefold() in known}
+        if assets:
+            manifest['bundleAssets'] = dict(sorted(assets.items()))
+        (output / RESOURCE_MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     return selected_ids
 
 

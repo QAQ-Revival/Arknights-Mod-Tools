@@ -7,13 +7,13 @@ import shutil
 import sys
 import tempfile
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
-from pc_layout import CHARACTER, character_hints, checked_file, current_bundles, game_roots, read_bindings, relative_path
+from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, read_bindings, relative_path, relocations
 
 MAX_BUNDLES = 4096
 PARTIAL_INDEX = 'bundle-index.partial.jsonl'
@@ -136,19 +136,52 @@ def build_bundles(request):
     if scopes is None and request.get('scopeSource') is not None:
         scopes = [request['scopeSource']]
     scoped = scopes is not None
+    if scoped and (not isinstance(scopes, list) or not scopes or len(scopes) > 1000):
+        raise ValueError('Invalid scope list')
+    scope_sources = [(Path(value).resolve(strict=True),) for value in scopes] if scoped else []
+    scope_sources = [(scope, read_bindings(scope)) for scope, in scope_sources]
+    # A game update may move a bundle's assets into another bundle. The assets
+    # it held, remembered by the Mod, by earlier builds or by the manifest the
+    # game kept from before the update, lead to the bundle that holds them now.
+    # It is read as the bundle the Mod was made for, so Mod files keep their names.
+    current_assets = bundle_assets(roots) or {}
+    remembered = {key: paths for key, (_, paths) in earlier_bundle_assets(roots).items()}
+    for entries in cache.values():
+        for entry, _ in entries:
+            if isinstance(entry.get('assets'), dict):
+                remembered.update((str(key).casefold(), paths) for key, paths in entry['assets'].items() if isinstance(paths, list))
+    all_bindings = [*bindings.values(), *(binding for _, found in scope_sources for binding in found.values())]
+    remembered.update((binding['bundle'].casefold(), binding['assets']) for binding in all_bindings if binding.get('assets'))
+    moved = relocations(roots, {binding['bundle'] for binding in all_bindings}, remembered)
+    aliases = {}
+    for bundle, (target, paths) in moved.items():
+        alias = (PurePosixPath(bundle).stem, paths)
+        if alias not in aliases.setdefault(target.casefold(), []):
+            aliases[target.casefold()].append(alias)
+    for item in resources:
+        if item['bundle'] in moved:
+            item['bundle'] = moved[item['bundle']][0]
+    def records_of(relative, original, **options):
+        found = aliases.get(relative.casefold())
+        return bundle_records(original, **options, **({'aliases': found} if found else {}))
+    def remembered_assets(relative):
+        """The assets a bundle holds and those of the bundles read as part of it."""
+        own = current_assets.get(relative.casefold())
+        result = {own[0]: own[1]} if own else {}
+        result.update((bundle, sorted(paths)) for bundle, (target, paths) in moved.items() if target.casefold() == relative.casefold())
+        return result
     affected = set()
     if scoped:
-        if not isinstance(scopes, list) or not scopes or len(scopes) > 1000:
-            raise ValueError('Invalid scope list')
         previous = request.get('affectedBundles', [])
         if not isinstance(previous, list) or len(previous) > MAX_BUNDLES:
             raise ValueError('Invalid affected bundle list')
         affected.update(relative_path(value).casefold() for value in previous)
-        for scope_source in scopes:
-            scope = Path(scope_source).resolve(strict=True)
-            scope_bindings = read_bindings(scope)
+        for scope, scope_bindings in scope_sources:
             scope_files = [file for file in source_files(scope) if file.suffix.lower() in ('.png', '.skel', '.atlas', '.json')]
-            scope_items = [(normalized(scope_bindings.get(file, {}).get('target', file.name)), scope_bindings.get(file, {}).get('bundle')) for file in scope_files]
+            def scope_bundle(file):
+                bundle = scope_bindings.get(file, {}).get('bundle')
+                return moved[bundle][0] if bundle in moved else bundle
+            scope_items = [(normalized(scope_bindings.get(file, {}).get('target', file.name)), scope_bundle(file)) for file in scope_files]
             scope_ids = {match.lower() for file in scope_files for match in CHARACTER.findall(file.name)}
             scope_ids.update(character_hints(request))
             scope_requested = [bundle or key for key, bundle in scope_items]
@@ -198,7 +231,7 @@ def build_bundles(request):
         if scoped and affected.difference(relative.casefold() for relative, _ in selected_originals):
             raise ValueError('A previously loaded game bundle is missing; restart and prepare Mods against the current game version')
         def select_inputs(relative, original):
-            records, _, _ = bundle_records(original)
+            records, _, _ = records_of(relative, original)
             selected, matched = [], {}
             for record in records:
                 for item in by_key.get(normalized(record['target']), []):
@@ -222,7 +255,7 @@ def build_bundles(request):
             cached = cached_bundle(cache, relative, before_hash, fingerprints[relative])
             if cached:
                 entry, file = cached
-                reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix()}, file))
+                reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix(), 'assets': remembered_assets(relative)}, file))
                 if fully_bound:
                     for item in items:
                         matches[item['file']].append((relative, item['key']))
@@ -285,7 +318,7 @@ def build_bundles(request):
                 report('build', index, len(loaded))
             if digest(original) != before_hash:
                 raise ValueError('Game resources changed during preparation')
-            records, _, platforms, env = bundle_records(original, return_env=True)
+            records, _, platforms, env = records_of(relative, original, return_env=True)
             by_target = {record['target']: record for record in records}
             selected = [(by_target[target], file) for target, file in targets]
             if any(platform not in (5, 19) for platform in platforms):
@@ -346,7 +379,7 @@ def build_bundles(request):
             target = stage / replacement
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(encoded)
-            finished({"source": original.relative_to(game.parent).as_posix(), "replacement": replacement, "sourceSha256": before_hash, "replacementSha256": hashlib.sha256(encoded).hexdigest(), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}), "inputFingerprint": fingerprints[relative][0]})
+            finished({"source": original.relative_to(game.parent).as_posix(), "replacement": replacement, "sourceSha256": before_hash, "replacementSha256": hashlib.sha256(encoded).hexdigest(), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}), "inputFingerprint": fingerprints[relative][0], "assets": remembered_assets(relative)})
             built = True
         lines = ["QAQR-ARKNIGHTS-PATCH\t1" if scoped else "QAQR-ARKNIGHTS-BUNDLES\t1", "GAME\t" + str(game)]
         for bundle in bundles:
