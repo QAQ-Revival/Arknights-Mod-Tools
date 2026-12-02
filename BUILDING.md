@@ -52,6 +52,11 @@ Copies include `.qaqr-resources.json`, binding each resource to a logical bundle
 and target name. Preserve this file when moving a converted Mod. Preparation
 combines all enabled resource edits for each original bundle, checks for edits
 to the same object, and verifies all unselected objects remain unchanged.
+With `skipUnboundMods`, a full build leaves out every Mod (top-level folder of
+the deployment) that has a resource without exactly one place in the current
+game, reports it in `skippedMods`, and builds the others; a Mod is never applied
+in part. `excludeMods` leaves Mods out from the start, so a scoped patch keeps
+out what the last full build skipped.
 
 `tests/pc_resources_check.py --game <Arknights.exe> --output <test-directory>`
 performs optional offline integration checks against a local installation. Its

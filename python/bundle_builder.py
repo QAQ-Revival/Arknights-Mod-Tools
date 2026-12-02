@@ -107,23 +107,22 @@ def build_bundles(request):
         priority = {name: index for index, name in enumerate(deployment.get('modOrder', []))}
         inputs.sort(key=lambda file: (priority.get(file.relative_to(source).parts[0], -1), file.as_posix()))
     bindings = read_bindings(source, max_manifests=10000)
+    # Each top-level folder of a deployment is one Mod.
+    excluded = request.get('excludeMods', [])
+    if not isinstance(excluded, list) or len(excluded) > 10000 or any(not isinstance(value, str) for value in excluded):
+        raise ValueError('Invalid excluded Mod list')
+    excluded = set(excluded)
     resources = []
-    by_key = {}
     for file in inputs:
         if file.suffix.lower() in BUNDLE_EXTS:
             raise ValueError("Convert raw Mod bundles into resources before enabling them")
         if file.suffix.lower() not in (".png", ".skel", ".atlas", ".json"):
             raise ValueError("Source loader supports character PNG/Spine resources only: " + file.name)
         binding = bindings.get(file, {})
-        resources.append({'file': file, 'key': normalized(binding.get('target', file.name)), 'bundle': binding.get('bundle')})
-        by_key.setdefault(resources[-1]['key'], []).append(resources[-1])
+        mod = file.relative_to(source).parts[0]
+        if mod not in excluded:
+            resources.append({'file': file, 'key': normalized(binding.get('target', file.name)), 'bundle': binding.get('bundle'), 'mod': mod})
     hash_resource = lru_cache(maxsize=None)(digest)
-    fully_bound = all(item['bundle'] for item in resources)
-    position = {item['file']: index for index, item in enumerate(resources)}
-    by_bundle = {}
-    for item in resources:
-        if item['bundle']:
-            by_bundle.setdefault(item['bundle'].casefold(), []).append(item)
     # resumeDirectories are what interrupted builds left behind. A caller that
     # passes the list, even empty, also gets this build's work kept on failure.
     resumable = 'resumeDirectories' in request
@@ -131,12 +130,6 @@ def build_bundles(request):
     if not isinstance(resume_directories, list) or len(resume_directories) > 64 or any(not isinstance(value, str) or not value for value in resume_directories):
         raise ValueError('Invalid resume directory list')
     cache = read_cache([*resume_directories, *([request['cacheDirectory']] if request.get('cacheDirectory') else [])])
-    ids = {match.lower() for file in inputs for match in CHARACTER.findall(file.name)}
-    ids.update(character_hints(request))
-    ids.update(match.lower() for item in bindings.values() for match in CHARACTER.findall(item['bundle']))
-    if len(ids) > 1000:
-        raise ValueError("Too many operators in a single preparation")
-    requested = [item['bundle'] or item['key'] for item in resources]
     # One patch may cover several toggled Mods (scopeSources); each must bind
     # unambiguously, or the caller retries them as separate patches.
     scopes = request.get('scopeSources')
@@ -177,56 +170,88 @@ def build_bundles(request):
                 affected.update(matches)
         if len(affected) > MAX_BUNDLES:
             raise ValueError('Too many bundles in a single patch')
-        requested = sorted(affected)
-    loaded = []
-    reused = []
-    fingerprints = {}
-    matches = {item['file']: [] for item in resources if not scoped or (item['bundle'] and item['bundle'].casefold() in affected)}
-    removed = []
-    selected_originals = current_bundles(roots, set() if scoped or (resources and all(item['bundle'] for item in resources)) else ids, requested)
-    if len(selected_originals) > MAX_BUNDLES:
-        raise ValueError('Too many bundles in a single preparation')
-    if scoped and affected.difference(relative.casefold() for relative, _ in selected_originals):
-        raise ValueError('A previously loaded game bundle is missing; restart and prepare Mods against the current game version')
-    def select_inputs(relative, original):
-        records, _, _ = bundle_records(original)
-        selected, matched = [], {}
-        for record in records:
-            for item in by_key.get(normalized(record['target']), []):
-                if not item['bundle'] or item['bundle'].casefold() == relative.casefold():
-                    selected.append((record['target'], item['file']))
-                    matches.setdefault(item['file'], []).append((relative, record['target']))
-                    matched[item['file']] = item
-        return selected, sorted(matched.values(), key=lambda item: position[item['file']])
-    for index, (relative, original) in enumerate(selected_originals):
-        if resumable:
-            report('scan', index, len(selected_originals))
-        before_hash = digest(original)
-        items = by_bundle.get(relative.casefold(), [])
-        selected = None
-        if not fully_bound:
-            # A resource without a binding goes to the bundle that has its name,
-            # so the bundle is read to learn its inputs. It is still only rebuilt
-            # when those inputs changed.
-            selected, items = select_inputs(relative, original)
-        fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs)
-        cached = cached_bundle(cache, relative, before_hash, fingerprints[relative])
-        if cached:
-            entry, file = cached
-            reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix()}, file))
-            if fully_bound:
-                for item in items:
-                    matches[item['file']].append((relative, item['key']))
-            continue
-        if fully_bound:
-            if scoped and not items:
-                removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
+
+    def plan(resources):
+        """Which bundles to rebuild, reuse or remove for these resources, and
+        the bundle records each resource matched."""
+        by_key, by_bundle = {}, {}
+        for item in resources:
+            by_key.setdefault(item['key'], []).append(item)
+            if item['bundle']:
+                by_bundle.setdefault(item['bundle'].casefold(), []).append(item)
+        fully_bound = all(item['bundle'] for item in resources)
+        position = {item['file']: index for index, item in enumerate(resources)}
+        ids = {match.lower() for item in resources for match in CHARACTER.findall(item['file'].name)}
+        ids.update(character_hints(request))
+        ids.update(match.lower() for item in resources if item['bundle'] for match in CHARACTER.findall(item['bundle']))
+        if len(ids) > 1000:
+            raise ValueError("Too many operators in a single preparation")
+        requested = sorted(affected) if scoped else [item['bundle'] or item['key'] for item in resources]
+        loaded = []
+        reused = []
+        fingerprints = {}
+        matches = {item['file']: [] for item in resources if not scoped or (item['bundle'] and item['bundle'].casefold() in affected)}
+        removed = []
+        selected_originals = current_bundles(roots, set() if scoped or (resources and fully_bound) else ids, requested)
+        if len(selected_originals) > MAX_BUNDLES:
+            raise ValueError('Too many bundles in a single preparation')
+        if scoped and affected.difference(relative.casefold() for relative, _ in selected_originals):
+            raise ValueError('A previously loaded game bundle is missing; restart and prepare Mods against the current game version')
+        def select_inputs(relative, original):
+            records, _, _ = bundle_records(original)
+            selected, matched = [], {}
+            for record in records:
+                for item in by_key.get(normalized(record['target']), []):
+                    if not item['bundle'] or item['bundle'].casefold() == relative.casefold():
+                        selected.append((record['target'], item['file']))
+                        matches.setdefault(item['file'], []).append((relative, record['target']))
+                        matched[item['file']] = item
+            return selected, sorted(matched.values(), key=lambda item: position[item['file']])
+        for index, (relative, original) in enumerate(selected_originals):
+            if resumable:
+                report('scan', index, len(selected_originals))
+            before_hash = digest(original)
+            items = by_bundle.get(relative.casefold(), [])
+            selected = None
+            if not fully_bound:
+                # A resource without a binding goes to the bundle that has its name,
+                # so the bundle is read to learn its inputs. It is still only rebuilt
+                # when those inputs changed.
+                selected, items = select_inputs(relative, original)
+            fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs)
+            cached = cached_bundle(cache, relative, before_hash, fingerprints[relative])
+            if cached:
+                entry, file = cached
+                reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix()}, file))
+                if fully_bound:
+                    for item in items:
+                        matches[item['file']].append((relative, item['key']))
                 continue
-            selected, _ = select_inputs(relative, original)
-        if selected:
-            loaded.append((relative, original, before_hash, selected))
-        elif scoped:
-            removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
+            if fully_bound:
+                if scoped and not items:
+                    removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
+                    continue
+                selected, _ = select_inputs(relative, original)
+            if selected:
+                loaded.append((relative, original, before_hash, selected))
+            elif scoped:
+                removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
+        return loaded, reused, removed, fingerprints, matches
+
+    # A full build can leave out a Mod the current game cannot take as a whole,
+    # with the reason, so a game update never stops every other Mod. Leaving it
+    # out entirely, rather than its unmatched files, never applies half of it.
+    skip_unbound = request.get('skipUnboundMods') is True and not scoped
+    mod_of = {item['file']: item['mod'] for item in resources}
+    skipped = {}
+    while True:
+        loaded, reused, removed, fingerprints, matches = plan([item for item in resources if item['mod'] not in skipped])
+        unbound = [(file, records) for file, records in matches.items() if len(records) != 1]
+        if not unbound or not skip_unbound:
+            break
+        for file, records in unbound:
+            entry = skipped.setdefault(mod_of[file], {'mod': mod_of[file], 'missing': [], 'ambiguous': []})
+            entry['ambiguous' if records else 'missing'].append(file.name)
     missing = [file.name for file, records in matches.items() if not records]
     ambiguous = [file.name for file, records in matches.items() if len(records) > 1]
     if missing:
@@ -335,7 +360,8 @@ def build_bundles(request):
         if partial:
             partial.close()
         stage.rename(output)
-        return {"success": True, "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
+        skipped_mods = [{**entry, 'missing': entry['missing'][:8], 'ambiguous': entry['ambiguous'][:8]} for entry in skipped.values()]
+        return {"success": True, "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
         if partial:
             partial.close()

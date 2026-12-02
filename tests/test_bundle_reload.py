@@ -294,6 +294,51 @@ class ScopedReload(unittest.TestCase):
                 result = build_bundles({'source': str(source), 'scopeSource': str(scope), 'gamePath': str(game), 'output': str(root / 'output')})
             self.assertEqual(len(result['removedBundles']), 500)
 
+    def test_a_mod_without_a_place_in_the_game_is_left_out_as_a_whole(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game = root / 'game/Arknights.exe'
+            game.parent.mkdir()
+            game.write_bytes(b'never executed')
+            originals = game.parent / 'Arknights_Data/StreamingAssets/AB/Windows/skinpack'
+            originals.mkdir(parents=True)
+            for name in ('a', 'c'):
+                (originals / (name + '.ab')).write_bytes(b'original ' + name.encode())
+            source, cache = root / 'resources', root / 'cache'
+            # Each top-level folder is one deployed Mod; the second lost one of its bundles in a game update.
+            for mod, files in (('kept', {'a.png': 'skinpack/a.ab'}), ('lost', {'b.png': 'skinpack/gone.ab', 'c.png': 'skinpack/c.ab'})):
+                (source / mod).mkdir(parents=True)
+                for name, bundle in files.items():
+                    (source / mod / name).write_bytes(b'pixels ' + name.encode())
+                (source / mod / '.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [
+                    {'file': name, 'target': name, 'bundle': bundle} for name, bundle in files.items()]}))
+            replacement = cache / 'bundles/skinpack/a.ab'
+            replacement.parent.mkdir(parents=True)
+            replacement.write_bytes(b'generated a')
+            (cache / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': [{
+                'logical': 'skinpack/a.ab', 'source': 'Arknights_Data/StreamingAssets/AB/Windows/skinpack/a.ab',
+                'replacement': 'bundles/skinpack/a.ab', 'sourceSha256': digest(originals / 'a.ab'), 'replacementSha256': digest(replacement),
+                'inputs': ['kept/a.png'], 'resources': ['a.png'],
+                'inputFingerprint': input_fingerprint([{'file': source / 'kept/a.png', 'key': 'a.png'}], source, digest, set())}]}))
+            def records(file, return_env=False):
+                self.assertEqual(file.name, 'c.ab', 'A reusable bundle was parsed')
+                result = ([{'target': 'c.png'}], [], [19])
+                return (*result, None) if return_env else result
+            request = {'source': str(source), 'gamePath': str(game), 'cacheDirectory': str(cache)}
+            try:
+                with patch('bundle_builder.bundle_records', records):
+                    with self.assertRaisesRegex(ValueError, 'No unambiguous current PC binding for: b.png'):
+                        build_bundles({**request, 'output': str(root / 'strict')})
+                    result = build_bundles({**request, 'output': str(root / 'lenient'), 'skipUnboundMods': True})
+                    self.assertEqual(result['skippedMods'], [{'mod': 'lost', 'missing': ['b.png'], 'ambiguous': []}])
+                    # Its other file is left out too, so no bundle carries half of the Mod.
+                    self.assertEqual([bundle['logical'] for bundle in result['bundles']], ['skinpack/a.ab'])
+                    self.assertNotIn('c.ab', (root / 'lenient/manifest.tsv').read_text())
+                    excluded = build_bundles({**request, 'output': str(root / 'excluded'), 'excludeMods': ['lost']})
+                    self.assertEqual((excluded['skippedMods'], excluded['reusedBundleCount']), ([], 1))
+            finally:
+                _bundle_index.cache_clear()
+
 
 if __name__ == '__main__':
     unittest.main()
