@@ -13,7 +13,7 @@ import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
-from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, read_bindings, relative_path, relocations
+from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, game_version, read_bindings, relative_path, relocations
 
 MAX_BUNDLES = 4096
 PARTIAL_INDEX = 'bundle-index.partial.jsonl'
@@ -93,8 +93,10 @@ def build_bundles(request):
     if not roots:
         raise ValueError("Select the current Arknights.exe before preparing PC bundles")
     game = Path(request["gamePath"]).resolve(strict=True)
-    output = Path(request["output"]).resolve()
-    if output.exists() or output.is_relative_to(source) or source.is_relative_to(output) or output.is_relative_to(game.parent):
+    # A dry run plans a full build and reports what it would leave out, without writing.
+    dry_run = request.get('dryRun') is True
+    output = None if dry_run else Path(request["output"]).resolve()
+    if output and (output.exists() or output.is_relative_to(source) or source.is_relative_to(output) or output.is_relative_to(game.parent)):
         raise ValueError("Output must be new and outside the game and Mod library")
     inputs = source_files(source, max_files=100000)
     # A user confirmation approves exact resource pairs, including their bytes.
@@ -274,7 +276,7 @@ def build_bundles(request):
     # A full build can leave out a Mod the current game cannot take as a whole,
     # with the reason, so a game update never stops every other Mod. Leaving it
     # out entirely, rather than its unmatched files, never applies half of it.
-    skip_unbound = request.get('skipUnboundMods') is True and not scoped
+    skip_unbound = (dry_run or request.get('skipUnboundMods') is True) and not scoped
     mod_of = {item['file']: item['mod'] for item in resources}
     skipped = {}
     while True:
@@ -291,6 +293,9 @@ def build_bundles(request):
         raise ValueError('No unambiguous current PC binding for: ' + ', '.join(missing[:8]))
     if ambiguous:
         raise ValueError('Specify a bundle in the resource manifest for: ' + ', '.join(ambiguous[:8]))
+    skipped_mods = [{**entry, 'missing': entry['missing'][:8], 'ambiguous': entry['ambiguous'][:8]} for entry in skipped.values()]
+    if dry_run:
+        return {'success': True, 'dryRun': True, 'gameVersion': game_version(roots), 'skippedMods': skipped_mods, 'resourceCount': len(matches), 'bundleCount': len(loaded) + len(reused)}
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.qaqr-bundles-', dir=output.parent))
     built = False
@@ -393,7 +398,6 @@ def build_bundles(request):
         if partial:
             partial.close()
         stage.rename(output)
-        skipped_mods = [{**entry, 'missing': entry['missing'][:8], 'ambiguous': entry['ambiguous'][:8]} for entry in skipped.values()]
         return {"success": True, "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
         if partial:

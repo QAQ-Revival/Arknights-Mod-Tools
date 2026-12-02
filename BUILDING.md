@@ -67,7 +67,9 @@ With `skipUnboundMods`, a full build leaves out every Mod (top-level folder of
 the deployment) that has a resource without exactly one place in the current
 game, reports it in `skippedMods`, and builds the others; a Mod is never applied
 in part. `excludeMods` leaves Mods out from the start, so a scoped patch keeps
-out what the last full build skipped.
+out what the last full build skipped. `dryRun` plans a full build without an
+output and returns `skippedMods` and the game's `gameVersion`, reading only the
+bundles the cache cannot vouch for (capability `binding-check-v1`).
 
 `tests/pc_resources_check.py --game <Arknights.exe> --output <test-directory>`
 performs optional offline integration checks against a local installation. Its

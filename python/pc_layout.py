@@ -42,6 +42,11 @@ def _listing(root_value):
         return None
 
 
+def game_version(roots):
+    """The newest hot update list version among the roots in use, or ''."""
+    return max((listing[0] for listing in map(_listing, map(str, roots)) if listing), default='')
+
+
 def read_manifest(data):
     """Bundle asset paths from the game's resource manifest (Torappu
     ResourceManifest, a FlatBuffer after a 128-byte signature): each logical

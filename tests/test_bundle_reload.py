@@ -336,6 +336,11 @@ class ScopedReload(unittest.TestCase):
                     self.assertNotIn('c.ab', (root / 'lenient/manifest.tsv').read_text())
                     excluded = build_bundles({**request, 'output': str(root / 'excluded'), 'excludeMods': ['lost']})
                     self.assertEqual((excluded['skippedMods'], excluded['reusedBundleCount']), ([], 1))
+                    # A dry run reports the same without writing anything.
+                    before = sorted(path.name for path in root.iterdir())
+                    checked = build_bundles({**request, 'dryRun': True})
+                    self.assertEqual((checked['dryRun'], checked['skippedMods'], checked['bundleCount']), (True, result['skippedMods'], 1))
+                    self.assertEqual(sorted(path.name for path in root.iterdir()), before)
             finally:
                 _bundle_index.cache_clear()
 
