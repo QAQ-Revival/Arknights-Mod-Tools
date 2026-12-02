@@ -5,9 +5,57 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 RESOURCE_MANIFEST = '.qaqr-resources.json'
+HOT_UPDATE_LIST = 'hot_update_list.json'
 CHARACTER = re.compile(r'char_\d+_[a-z0-9]+', re.I)
 CHARACTER_DIRS = ('chararts', 'skinpack', 'charpack', 'arts/dynchars', 'refs/fx/texture/overseas')
 SHARED_BUNDLES = ('arts/charavatars/avatar_hub.ab', 'arts/charportraits/portraits_hub.ab', 'arts/dynchars/effect.ab')
+# Since 26-11-22 most game bundles carry a content tag in their file name
+# (avatar_hub.ac3494.ab), which changes with the game version. Mods, bindings
+# and earlier builds name a bundle by its logical path, without the tag.
+CONTENT_TAG = re.compile(r'\.[0-9a-f]{6}(?=\.ab$)', re.I)
+
+
+def logical_path(value):
+    return CONTENT_TAG.sub('', value)
+
+
+def logical_stem(file):
+    return PurePosixPath(logical_path(file.name)).stem
+
+
+@lru_cache(maxsize=4)
+def _listing(root_value):
+    """The version of a root's hot update list and its bundle file names by
+    logical path, or None when the root has no readable list."""
+    try:
+        data = json.loads((Path(root_value) / HOT_UPDATE_LIST).read_text(encoding='utf-8'))
+        names = {}
+        for info in data['abInfos']:
+            name = info['name']
+            if name.lower().endswith('.ab'):
+                names[logical_path(name).casefold()] = name.casefold()
+        return str(data['versionId']), names
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _listed(root, relative):
+    """A file counts when its root lists it, or when the root has no list."""
+    listing = _listing(str(root))
+    return listing is None or listing[1].get(logical_path(relative).casefold()) == relative.casefold()
+
+
+def _current_file(root, logical):
+    """The file a root holds for a logical bundle path, under its tagged name when it has one."""
+    listing = _listing(str(root))
+    if listing is None:
+        file = checked_file(root, logical)
+    else:
+        name = listing[1].get(logical.casefold())
+        if not name:
+            return None
+        file = checked_file(root, name)
+    return file if file.is_file() else None
 
 
 def relative_path(value):
@@ -38,7 +86,12 @@ def game_roots(game_path):
     if exe.name.lower() != 'arknights.exe' or not exe.is_file():
         raise ValueError('Select Arknights.exe')
     data = exe.parent / 'Arknights_Data'
-    return [data / 'PersistentData/Bundles', data / 'StreamingAssets/AB/Windows']
+    downloaded, installed = data / 'PersistentData/Bundles', data / 'StreamingAssets/AB/Windows'
+    # Downloads from before a game update are what the game replaces, not what it loads.
+    old, new = _listing(str(downloaded)), _listing(str(installed))
+    if old and new and old[0] < new[0]:
+        return [installed]
+    return [downloaded, installed]
 
 
 def character_hints(request):
@@ -58,7 +111,8 @@ def _bundle_index(root_values):
         if root.is_dir():
             for file in root.rglob('*.ab'):
                 relative = file.relative_to(root).as_posix()
-                found.setdefault(relative.casefold(), (relative, file))
+                if _listed(root, relative):
+                    found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
     return tuple(found.values())
 
 
@@ -68,10 +122,10 @@ def requested_bundles(roots, requested):
     for value in requested:
         if not isinstance(value, str) or not value.lower().endswith('.ab'):
             continue
-        value = relative_path(value)
+        value = logical_path(relative_path(value))
         for root in roots:
-            file = checked_file(root, value)
-            if file.is_file():
+            file = _current_file(root, value)
+            if file:
                 found[value.casefold()] = (value, file)
                 break
         else:
@@ -81,11 +135,9 @@ def requested_bundles(roots, requested):
     indexed = _bundle_index(tuple(str(root) for root in roots))
     by_name = {}
     for relative, file in indexed:
-        by_name.setdefault(file.name.casefold(), []).append((relative, file))
+        by_name.setdefault(PurePosixPath(relative).name.casefold(), []).append((relative, file))
     for value in unresolved:
-        if not isinstance(value, str) or not value.lower().endswith('.ab'):
-            continue
-        value = relative_path(value).casefold()
+        value = value.casefold()
         candidates = by_name.get(PurePosixPath(value).name, [])
         exact = [item for item in candidates if value == item[0].casefold() or value.endswith('/' + item[0].casefold())]
         if len(exact) == 1:
@@ -104,7 +156,7 @@ def requested_bundles(roots, requested):
         if len(candidates) == 1:
             relative, file = candidates[0]
             root = next(root for root in roots if file.is_relative_to(root))
-            checked_file(root, relative)
+            checked_file(root, file.relative_to(root).as_posix())
             found[relative.casefold()] = (relative, file)
     return list(found.values())
 
@@ -121,18 +173,19 @@ def current_bundles(roots, ids, requested=()):
                 continue
             iterator = directory.rglob('*.ab') if category.startswith('refs/') else directory.glob('*.ab')
             for file in iterator:
-                if not ids.intersection(match.lower() for match in CHARACTER.findall(file.stem)):
+                if not ids.intersection(match.lower() for match in CHARACTER.findall(logical_stem(file))):
                     continue
                 relative = file.relative_to(root).as_posix()
                 checked_file(root, relative)
-                found.setdefault(relative.lower(), (relative, file))
+                if _listed(root, relative):
+                    found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
         for relative in SHARED_BUNDLES:
             prefix = 'charavatars_' if 'charavatars' in relative else 'charportraits_' if 'charportraits' in relative else 'effect__texture_'
             if relative not in requested and PurePosixPath(relative).name not in requested and not any(value.startswith(prefix) for value in requested):
                 continue
-            file = checked_file(root, relative)
-            if file.is_file():
-                found.setdefault(relative.lower(), (relative, file))
+            file = _current_file(root, relative)
+            if file:
+                found.setdefault(relative.casefold(), (relative, file))
     return [found[key] for key in sorted(found)]
 
 

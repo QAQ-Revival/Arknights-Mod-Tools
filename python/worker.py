@@ -15,7 +15,7 @@ import UnityPy
 from UnityPy.enums import CompressionFlags
 from UnityPy.helpers import CompressionHelper
 from lz4ak import decompress_lz4ak
-from pc_layout import CHARACTER, RESOURCE_MANIFEST, character_hints, current_bundles, game_roots, read_bindings, relative_path
+from pc_layout import CHARACTER, RESOURCE_MANIFEST, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
 
 CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
 MAX_BUNDLE = 512 * 1024 * 1024
@@ -227,7 +227,7 @@ def bundle_records(file, return_env=False):
                 # depending on object order or version-specific numeric IDs.
                 label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', obj.read().m_Name).rstrip('. ')
                 suffix = '__binding_' + signature if len(same_name) > 1 else ''
-                add(obj, file.stem + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
+                add(obj, logical_stem(file) + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
     unique = {}
     ambiguous = set()
     for record in records:
@@ -372,7 +372,7 @@ def run(request, *, payload_sink=None):
             choices = [choice for choice in choices if choice['bundle'].casefold() == item['bundle'].casefold()]
         elif len(choices) > 1 and item['kind'] != 'loose':
             # A preserved skinpack/chararts path can disambiguate an imported AB.
-            scoped = [choice for choice in choices if item['source'].casefold().endswith(choice['bundle'].casefold())]
+            scoped = [choice for choice in choices if logical_path(item['source']).casefold().endswith(choice['bundle'].casefold())]
             if len(scoped) == 1:
                 choices = scoped
         return choices

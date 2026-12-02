@@ -35,7 +35,11 @@ templates. It preserves the Windows platform and object identities. Only known
 texture/Spine object bindings are replaced. Original game files are read only.
 
 PC discovery overlays `PersistentData/Bundles` on `StreamingAssets/AB/Windows`
-by complete relative path. It covers `chararts`, `skinpack`, `charpack`,
+by complete relative path, unless the downloads' `hot_update_list.json` is older
+than the installed one: after a game update the game replaces them instead of
+loading them. A root's list names its current files. Bundles are identified by
+logical path, without the content tag the game adds to most file names since
+26-11-22 (`avatar_hub.ac3494.ab` is `avatar_hub.ab`). It covers `chararts`, `skinpack`, `charpack`,
 `arts/dynchars` (including outfit suffixes), and operator texture dependencies.
 Dynamic portraits, entrances, special illustrations and multiple atlas pages
 follow their actual prefab, skeleton and material references. Same-named assets

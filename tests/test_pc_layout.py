@@ -1,16 +1,35 @@
 import os,sys,tempfile,unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(os.environ.get('QAQR_ARKNIGHTS_TOOLS',Path(__file__).resolve().parents[1]))/'python'))
-from pc_layout import current_bundles,requested_bundles,_bundle_index
+import json
+from pc_layout import current_bundles,game_roots,requested_bundles,_bundle_index,_listing
 class Paths(unittest.TestCase):
  def setUp(self):
   base=Path(os.environ.get('QAQR_TEST_TMP',tempfile.gettempdir())).resolve()
   self.temp=tempfile.TemporaryDirectory(dir=base);self.root=Path(self.temp.name)
   assert self.root.resolve().is_relative_to(base)
   self.roots=[self.root/'download',self.root/'installed']
- def tearDown(self):self.temp.cleanup();_bundle_index.cache_clear()
+ def tearDown(self):self.temp.cleanup();_bundle_index.cache_clear();_listing.cache_clear()
  def file(self,root,relative):
   file=root/relative;file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(b'test');return file
+ def listing(self,root,version,names):
+  root.mkdir(parents=True,exist_ok=True)
+  (root/'hot_update_list.json').write_text(json.dumps({'versionId':version,'abInfos':[{'name':name} for name in names]}),encoding='utf-8')
+ def test_tagged_file_names_resolve_by_logical_path(self):
+  installed=self.roots[1]
+  self.listing(installed,'26-11-22',['avg/characters/avg_1_demo.fb6d92.ab','arts/charavatars/avatar_hub.ac3494.ab'])
+  avg=self.file(installed,'avg/characters/avg_1_demo.fb6d92.ab');hub=self.file(installed,'arts/charavatars/avatar_hub.ac3494.ab')
+  self.file(installed,'avg/characters/avg_1_demo.ab')  # A leftover the list no longer names.
+  self.assertEqual(requested_bundles(self.roots,['avg/characters/avg_1_demo.ab']),[('avg/characters/avg_1_demo.ab',avg)])
+  self.assertEqual(requested_bundles(self.roots,['wrapper/avg_1_demo.ab']),[('avg/characters/avg_1_demo.ab',avg)])
+  self.assertEqual(current_bundles(self.roots,set(),['charavatars_char_001_demo.png']),[('arts/charavatars/avatar_hub.ab',hub)])
+ def test_downloads_older_than_the_installed_game_are_ignored(self):
+  exe=self.root/'Arknights.exe';exe.write_bytes(b'');data=self.root/'Arknights_Data'
+  downloaded,installed=data/'PersistentData/Bundles',data/'StreamingAssets/AB/Windows'
+  self.listing(downloaded,'26-11-13-06-34-18',[]);self.listing(installed,'26-11-22-02-54-32',[])
+  self.assertEqual(game_roots(str(exe)),[installed])
+  _listing.cache_clear();self.listing(downloaded,'26-11-23-00-00-00',[])
+  self.assertEqual(game_roots(str(exe)),[downloaded,installed])
  def test_generic_suffix_and_download_precedence(self):
   self.file(self.roots[1],'avg/imgs/cg.ab');expected=self.file(self.roots[0],'avg/imgs/cg.ab')
   self.assertEqual(current_bundles(self.roots,set(),['wrapper/imgs/cg.ab']),[('avg/imgs/cg.ab',expected)])
