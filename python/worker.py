@@ -14,6 +14,7 @@ from pathlib import Path
 import UnityPy
 from UnityPy.enums import CompressionFlags
 from UnityPy.helpers import CompressionHelper
+from UnityPy.export import Texture2DConverter
 from lz4ak import decompress_lz4ak
 from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
 
@@ -285,15 +286,43 @@ def current_records(roots, ids, requested=()):
 
 
 def texture_image(record, merge_alpha=False):
-    image = record['object'].read().image.convert('RGBA')
+    image = texture_picture(record['object'].read()).convert('RGBA')
     if merge_alpha:
         if record.get('alphaAmbiguous') or not record.get('alphaTransformCompatible', True):
             raise ValueError('Separate alpha uses ambiguous references or different UV transforms')
         alpha_data = record['alphaObject'].read()
-        alpha = alpha_data.image.convert('RGB').getchannel('R')
+        alpha = texture_picture(alpha_data).convert('RGB').getchannel('R')
         if alpha.size != image.size:
             from PIL import Image
             mode = getattr(getattr(alpha_data, 'm_TextureSettings', None), 'm_FilterMode', None)
+def astc_file_header(raw, width, height):
+    """The length of an .astc file header in front of a texture's blocks, or 0.
+    Mod tools that replace a texture often store the whole .astc file. The game
+    skips its 16-byte header; read as a block, it puts every block one place
+    late, which moves the picture one block to the right. A static illustration
+    hides that, a Spine atlas does not."""
+    if len(raw) < 16 or bytes(raw[:4]) != b'\x13\xab\xa1\x5c':
+        return 0
+    block_x, block_y, block_z = raw[4], raw[5], raw[6]
+    def size(position):
+        return int.from_bytes(raw[position:position + 3], 'little')
+    # Only a header that describes this very texture, followed by all of its blocks.
+    if not block_x or not block_y or block_z != 1 or (size(7), size(10), size(13)) != (width, height, 1):
+        return 0
+    blocks = -(-width // block_x) * -(-height // block_y)
+    return 16 if len(raw) - 16 >= blocks * 16 else 0
+
+
+def texture_picture(data):
+    """A texture's picture, read past a file header stored with its blocks."""
+    raw = data.get_image_data()
+    header = astc_file_header(raw, data.m_Width, data.m_Height)
+    if not header:
+        return data.image
+    reader = data.object_reader
+    return Texture2DConverter.parse_image_data(bytes(raw[header:]), data.m_Width, data.m_Height, data.m_TextureFormat, getattr(reader, 'version', (0, 0, 0, 0)), getattr(reader, 'platform', 0), getattr(data, 'm_PlatformBlob', None))
+
+
             if mode not in (0, 1, 2):
                 raise ValueError('Separate alpha dimensions differ and its sampler mode is unknown')
             record['alphaResampling'] = {'from': list(alpha.size), 'to': list(image.size), 'filter': 'nearest' if mode == 0 else 'bilinear'}

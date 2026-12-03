@@ -73,7 +73,7 @@ class Paths(unittest.TestCase):
   from worker import texture_image
   from PIL import Image
   from types import SimpleNamespace
-  def obj(image):return SimpleNamespace(read=lambda:SimpleNamespace(image=image,m_TextureSettings=SimpleNamespace(m_FilterMode=1)))
+  def obj(image):return SimpleNamespace(read=lambda:SimpleNamespace(image=image,m_Width=image.width,m_Height=image.height,get_image_data=lambda:b'',m_TextureSettings=SimpleNamespace(m_FilterMode=1)))
   color=Image.new('RGBA',(2,1),(20,30,40,255));alpha=Image.new('RGB',(2,1));alpha.putdata([(17,17,17),(232,232,232)])
   record={'object':obj(color),'alphaObject':obj(alpha),'alphaTransformCompatible':True}
   result=texture_image(record,True)
