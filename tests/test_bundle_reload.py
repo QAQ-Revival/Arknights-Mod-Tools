@@ -11,7 +11,59 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 from bundle_builder import build_bundles, digest, input_fingerprint, input_fingerprints
 from pc_layout import _bundle_index
+from file_hashes import FileHashes
 from worker import normalized
+
+
+# One text object per package stands in for Unity serialization.
+class FakeData:
+    def __init__(self, store):
+        self.store, self.m_Script = store, store['script']
+    def save(self):
+        self.store['script'] = self.m_Script
+
+
+class FakeObject:
+    def __init__(self, store):
+        self.store, self.path_id = store, 1
+        self.type, self.assets_file = SimpleNamespace(name='TextAsset'), SimpleNamespace(name='assets')
+    def read(self):
+        return FakeData(self.store)
+    def get_raw_data(self):
+        return self.store['script'].encode()
+
+
+class FakeEnv:
+    def __init__(self, store):
+        self.store, self.objects, self.assets = store, [FakeObject(store)], [SimpleNamespace(target_platform=19)]
+        self.files = {'root': self}
+    def save(self, packer):
+        return json.dumps(self.store).encode()
+
+
+def spine_library(root, names):
+    """A game and a library with one bound skeleton per bundle, and what reads the bundles:
+    names put in `broken` cannot be built, and every bundle built is noted in `rebuilt`."""
+    game = root / 'game/Arknights.exe'
+    game.parent.mkdir()
+    game.write_bytes(b'never executed')
+    originals = game.parent / 'Arknights_Data/StreamingAssets/AB/Windows/skinpack'
+    originals.mkdir(parents=True)
+    source = root / 'resources'
+    source.mkdir(); (root / 'work').mkdir()
+    for name in names:
+        (originals / (name + '.ab')).write_bytes(b'original ' + name.encode())
+        (source / (name + '.skel')).write_bytes(b'skeleton ' + name.encode())
+    (source / '.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [
+        {'file': name + '.skel', 'target': name + '.skel', 'bundle': f'skinpack/{name}.ab'} for name in names]}))
+    broken, rebuilt = set(), []
+    def records(file, return_env=False):
+        env = FakeEnv({'script': ''})
+        result = ([{'target': file.stem + '.skel', 'kind': 'spine', 'object': env.objects[0]}], [], [13 if file.name in broken else 19])
+        if return_env:
+            rebuilt.append(file.name)
+        return (*result, env) if return_env else result
+    return game, source, records, broken, rebuilt
 
 
 class ScopedReload(unittest.TestCase):
@@ -205,72 +257,112 @@ class ScopedReload(unittest.TestCase):
             finally:
                 _bundle_index.cache_clear()
 
-    def test_interrupted_build_keeps_its_bundles_for_the_next_attempt(self):
-        # One text object per package stands in for Unity serialization.
-        class FakeData:
-            def __init__(self, store):
-                self.store, self.m_Script = store, store['script']
-            def save(self):
-                self.store['script'] = self.m_Script
-        class FakeObject:
-            def __init__(self, store):
-                self.store, self.path_id = store, 1
-                self.type, self.assets_file = SimpleNamespace(name='TextAsset'), SimpleNamespace(name='assets')
-            def read(self):
-                return FakeData(self.store)
-            def get_raw_data(self):
-                return self.store['script'].encode()
-        class FakeEnv:
-            def __init__(self, store):
-                self.store, self.objects, self.assets = store, [FakeObject(store)], [SimpleNamespace(target_platform=19)]
-                self.files = {'root': self}
-            def save(self, packer):
-                return json.dumps(self.store).encode()
+    def test_stopped_build_is_continued_in_its_directory(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
             root = Path(directory)
-            game = root / 'game/Arknights.exe'
-            game.parent.mkdir()
-            game.write_bytes(b'never executed')
-            originals = game.parent / 'Arknights_Data/StreamingAssets/AB/Windows/skinpack'
-            originals.mkdir(parents=True)
-            source, work = root / 'resources', root / 'work'
-            source.mkdir(); work.mkdir()
-            for name in ('a', 'b'):
-                (originals / (name + '.ab')).write_bytes(b'original ' + name.encode())
-                (source / (name + '.skel')).write_bytes(b'skeleton ' + name.encode())
-            (source / '.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [
-                {'file': name + '.skel', 'target': name + '.skel', 'bundle': f'skinpack/{name}.ab'} for name in ('a', 'b')]}))
-            broken, rebuilt = {'b.ab'}, []
-            def records(file, return_env=False):
-                env = FakeEnv({'script': ''})
-                result = ([{'target': file.stem + '.skel', 'kind': 'spine', 'object': env.objects[0]}], [], [13 if file.name in broken else 19])
-                if return_env:
-                    rebuilt.append(file.name)
-                return (*result, env) if return_env else result
-            request = {'source': str(source), 'gamePath': str(game)}
-            leftovers = lambda: sorted(work.glob('.qaqr-bundles-*'))
+            game, source, records, broken, rebuilt = spine_library(root, ('a', 'b'))
+            output = root / 'work/PC-Bundles'
+            request = {'source': str(source), 'gamePath': str(game), 'output': str(output)}
+            partial = output / 'bundle-index.partial.jsonl'
             try:
                 with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
+                    broken.add('b.ab')
                     with self.assertRaisesRegex(ValueError, 'non-Windows'):
-                        build_bundles({**request, 'output': str(work / 'plain')})
-                    self.assertEqual(leftovers(), [], 'A build that cannot be resumed leaves nothing behind')
-                    with self.assertRaisesRegex(ValueError, 'non-Windows'):
-                        build_bundles({**request, 'output': str(work / 'first'), 'resumeDirectories': []})
-                    self.assertEqual(len(leftovers()), 1)
-                    partial = leftovers()[0] / 'bundle-index.partial.jsonl'
+                        build_bundles(request)
                     self.assertEqual([json.loads(line)['logical'] for line in partial.read_text().splitlines()], ['skinpack/a.ab'])
+                    self.assertFalse((output / 'manifest.tsv').exists(), 'A directory being built is not a build')
                     with partial.open('a') as stream:
                         stream.write('{"logical": "skinpack/b.ab", "replace')  # The line a killed build was writing.
+                    (output / 'bundles/skinpack/b.ab.new').write_bytes(b'half a bundle')
                     broken.clear(); rebuilt.clear()
-                    result = build_bundles({**request, 'output': str(work / 'second'), 'resumeDirectories': [str(leftovers()[0])]})
+                    result = build_bundles(request)
                     self.assertEqual((result['reusedBundleCount'], result['bundleCount'], rebuilt), (1, 2, ['b.ab']))
-                    self.assertEqual(len(leftovers()), 1, 'The finished build moved to its output')
-                    self.assertEqual(len((work / 'second/bundle-index.partial.jsonl').read_text().splitlines()), 2)
-                    self.assertEqual(digest(work / 'second/bundles/skinpack/a.ab'), result['bundles'][0]['replacementSha256'])
-                    # A finished build that never got its index is as good as a cache.
+                    self.assertEqual(sorted(file.name for file in (output / 'bundles/skinpack').iterdir()), ['a.ab', 'b.ab'])
+                    self.assertEqual(digest(output / 'bundles/skinpack/a.ab'), result['bundles'][0]['replacementSha256'])
+                    # A finished build that never got its index is continued the same way.
                     rebuilt.clear()
-                    again = build_bundles({**request, 'output': str(work / 'third'), 'resumeDirectories': [str(work / 'second')]})
+                    again = build_bundles(request)
                     self.assertEqual((again['reusedBundleCount'], rebuilt), (2, []))
+                    # A build that fails before it writes anything leaves the finished one as it is.
+                    (source / 'unbound.png').write_bytes(b'belongs nowhere')
+                    with self.assertRaisesRegex(ValueError, 'Specify a bundle|No unambiguous'):
+                        build_bundles(request)
+                    self.assertTrue((output / 'manifest.tsv').exists())
+            finally:
+                _bundle_index.cache_clear()
+
+    def test_bundles_of_another_build_are_taken_over(self):
+        """A patch the running game took, or what an earlier version left behind, saves building its bundles again."""
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game, source, records, _, rebuilt = spine_library(root, ('a', 'b'))
+            other, output = root / 'work/patch', root / 'work/PC-Bundles'
+            request = {'source': str(source), 'gamePath': str(game)}
+            try:
+                with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
+                    first = build_bundles({**request, 'output': str(other)})
+                    # Its index also lists a bundle it does not hold, as the index of a patch does.
+                    (other / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': first['bundles']}))
+                    (other / 'bundles/skinpack/b.ab').unlink()
+                    (output / 'bundles/skinpack').mkdir(parents=True)
+                    (output / 'bundles/skinpack/a.ab').write_bytes(b'what a stopped build left under that name')
+                    rebuilt.clear()
+                    result = build_bundles({**request, 'output': str(output), 'resumeDirectories': [str(other)]})
+                    self.assertEqual((result['reusedBundleCount'], rebuilt), (1, ['b.ab']))
+                    self.assertEqual(digest(output / 'bundles/skinpack/a.ab'), first['bundles'][0]['replacementSha256'])
+                    self.assertEqual(digest(other / 'bundles/skinpack/a.ab'), first['bundles'][0]['replacementSha256'], 'The other build keeps its bundle')
+                    self.assertEqual(len((output / 'bundle-index.partial.jsonl').read_text().splitlines()), 2, 'A bundle brought in is listed like one that was built')
+            finally:
+                _bundle_index.cache_clear()
+
+    def test_library_build_reads_and_writes_only_what_changed(self):
+        """The rule every change to the build has to keep: its work follows the change, not the library."""
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            probe = FileHashes(str(root / 'probe.tsv'))
+            (root / 'probe').write_bytes(b'probe')
+            probe.digest(root / 'probe'); probe.digest(root / 'probe')
+            if probe.read != 1:
+                self.skipTest('This volume has no change journal to remember files by')
+            names = ('a', 'b', 'c')
+            game, source, records, _, rebuilt = spine_library(root, names)
+            output, store = root / 'work/PC-Bundles', root / 'work/hashes.tsv'
+            request = {'source': str(source), 'gamePath': str(game), 'output': str(output), 'hashStore': str(store)}
+            state = lambda: {file.name: (file.stat().st_ino, file.stat().st_mtime_ns, file.stat().st_nlink, file.read_bytes()) for file in (output / 'bundles/skinpack').iterdir()}
+            def finish(result):
+                (output / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': result['bundles']}))
+                (output / 'bundle-index.partial.jsonl').unlink()
+            try:
+                with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
+                    first = build_bundles(request)
+                    self.assertEqual((sorted(rebuilt), first['filesRead']), (['a.ab', 'b.ab', 'c.ab'], 6), 'Every original and resource is read once')
+                    finish(first)
+                    # The bundles just written are read once, like any file met for the first time.
+                    self.assertEqual(build_bundles(request)['filesRead'], 3)
+                    before = state(); rebuilt.clear()
+                    unchanged = build_bundles(request)
+                    self.assertEqual((unchanged['filesRead'], unchanged['reusedBundleCount'], rebuilt, state()), (0, 3, [], before))
+                    self.assertEqual((output / 'bundle-index.partial.jsonl').read_text(), '', 'A bundle left in its place is already listed')
+                    # One resource changes: its bundle alone is built, and nothing else is read or touched.
+                    (source / 'b.skel').write_bytes(b'skeleton b, edited')
+                    edited = build_bundles(request)
+                    self.assertEqual((edited['filesRead'], edited['reusedBundleCount'], rebuilt), (1, 2, ['b.ab']))
+                    after = state()
+                    self.assertEqual(({name: after[name] for name in ('a.ab', 'c.ab')}, after['b.ab'][2]), ({name: before[name] for name in ('a.ab', 'c.ab')}, 1))
+                    self.assertNotEqual(after['b.ab'][3], before['b.ab'][3])
+                    finish(edited)
+                    # A dry run remembers nothing and writes nothing.
+                    kept = store.read_bytes()
+                    checked = build_bundles({key: value for key, value in request.items() if key != 'output'} | {'dryRun': True, 'cacheDirectory': str(output)})
+                    self.assertEqual((checked['bundleCount'], checked['filesRead'], store.read_bytes(), state()), (3, 1, kept, after))
+                    # A Mod that leaves takes its bundle with it; the others stay as they are.
+                    (source / 'c.skel').unlink()
+                    (source / '.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [
+                        {'file': name + '.skel', 'target': name + '.skel', 'bundle': f'skinpack/{name}.ab'} for name in ('a', 'b')]}))
+                    rebuilt.clear()
+                    smaller = build_bundles(request)
+                    self.assertEqual((smaller['bundleCount'], rebuilt, sorted(state()), state()['a.ab']), (2, [], ['a.ab', 'b.ab'], before['a.ab']))
+                    self.assertNotIn('c.ab', (output / 'manifest.tsv').read_text())
             finally:
                 _bundle_index.cache_clear()
 

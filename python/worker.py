@@ -7,14 +7,15 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 import UnityPy
 from UnityPy.enums import CompressionFlags
-from UnityPy.helpers import CompressionHelper
 from UnityPy.export import Texture2DConverter
+from UnityPy.helpers import CompressionHelper
 from lz4ak import decompress_lz4ak
 from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
 
@@ -36,17 +37,26 @@ def normalized(name):
 
 
 def source_files(root, *, max_files=20000):
+    """The resource files below root. Each directory is listed once and nothing is asked about
+    a single file: a deployment of thirty thousand files is looked through by every build and
+    every patch, and a question per file took longer than building the patch."""
     files = []
-    for item in root.rglob("*"):
-        parts = item.relative_to(root).parts
-        if any(p.startswith(".") or p.lower().startswith(("disable_", "disabled_")) or p.lower() in ("logs", "dump") for p in parts):
-            continue
-        if item.is_symlink() or (hasattr(item, 'is_junction') and item.is_junction()) or not item.resolve().is_relative_to(root):
-            raise ValueError("Linked source is not supported")
-        if item.is_file() and not re.match(r"^(preview[._]|_cover|(?:readme|licen[cs]e|copying)(?:[.]|$)|tags[.]json$|info[.]json$)", item.name, re.I):
-            files.append(item)
-        if len(files) > max_files:
-            raise ValueError("Too many files")
+    def visit(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name.lower()
+                if name.startswith(".") or name.startswith(("disable_", "disabled_")) or name in ("logs", "dump"):
+                    continue
+                # Nothing below a link is reached, so no file found here lies outside root.
+                if entry.is_symlink() or entry.is_junction():
+                    raise ValueError("Linked source is not supported")
+                if entry.is_dir(follow_symlinks=False):
+                    visit(entry.path)
+                elif entry.is_file(follow_symlinks=False) and not re.match(r"^(preview[._]|_cover|(?:readme|licen[cs]e|copying)(?:[.]|$)|tags[.]json$|info[.]json$)", entry.name, re.I):
+                    files.append(Path(entry.path))
+                if len(files) > max_files:
+                    raise ValueError("Too many files")
+    visit(root)
     return sorted(files)
 
 
@@ -285,16 +295,6 @@ def current_records(roots, ids, requested=()):
     return found, warnings, digest.hexdigest()
 
 
-def texture_image(record, merge_alpha=False):
-    image = texture_picture(record['object'].read()).convert('RGBA')
-    if merge_alpha:
-        if record.get('alphaAmbiguous') or not record.get('alphaTransformCompatible', True):
-            raise ValueError('Separate alpha uses ambiguous references or different UV transforms')
-        alpha_data = record['alphaObject'].read()
-        alpha = texture_picture(alpha_data).convert('RGB').getchannel('R')
-        if alpha.size != image.size:
-            from PIL import Image
-            mode = getattr(getattr(alpha_data, 'm_TextureSettings', None), 'm_FilterMode', None)
 def astc_file_header(raw, width, height):
     """The length of an .astc file header in front of a texture's blocks, or 0.
     Mod tools that replace a texture often store the whole .astc file. The game
@@ -323,6 +323,16 @@ def texture_picture(data):
     return Texture2DConverter.parse_image_data(bytes(raw[header:]), data.m_Width, data.m_Height, data.m_TextureFormat, getattr(reader, 'version', (0, 0, 0, 0)), getattr(reader, 'platform', 0), getattr(data, 'm_PlatformBlob', None))
 
 
+def texture_image(record, merge_alpha=False):
+    image = texture_picture(record['object'].read()).convert('RGBA')
+    if merge_alpha:
+        if record.get('alphaAmbiguous') or not record.get('alphaTransformCompatible', True):
+            raise ValueError('Separate alpha uses ambiguous references or different UV transforms')
+        alpha_data = record['alphaObject'].read()
+        alpha = texture_picture(alpha_data).convert('RGB').getchannel('R')
+        if alpha.size != image.size:
+            from PIL import Image
+            mode = getattr(getattr(alpha_data, 'm_TextureSettings', None), 'm_FilterMode', None)
             if mode not in (0, 1, 2):
                 raise ValueError('Separate alpha dimensions differ and its sampler mode is unknown')
             record['alphaResampling'] = {'from': list(alpha.size), 'to': list(image.size), 'filter': 'nearest' if mode == 0 else 'bilinear'}
@@ -383,7 +393,7 @@ def run(request, *, payload_sink=None):
         if request.get("gamePath") and output.is_relative_to(Path(request["gamePath"]).resolve().parent):
             raise ValueError("Game directory is read-only")
     inputs = source_files(root)
-    bindings = read_bindings(root)
+    bindings = read_bindings(root, known=set(inputs))
     bundles = [file for file in inputs if file.suffix.lower() in BUNDLE_EXTS]
     ids = {match.lower() for file in inputs for match in CHARACTER.findall(file.name)}
     ids.update(character_hints(request))

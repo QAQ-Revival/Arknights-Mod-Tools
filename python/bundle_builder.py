@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -13,6 +14,7 @@ import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
+from file_hashes import FileHashes
 from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, game_version, read_bindings, relative_path, relocations
 
 MAX_BUNDLES = 4096
@@ -33,27 +35,40 @@ def report(phase, done, total):
         pass  # The caller is gone. Finish anyway: the next build takes these bundles over.
 
 
+def unhindered(action):
+    """Replace or remove a file that a reader may hold for a moment: the manager's check
+    of the library, which only reads, or a scanner."""
+    for attempt in range(8):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def read_cache(directories):
     """Bundles of earlier builds by logical path. A finished build has an index;
-    an interrupted one lists each bundle it finished on a line of its own."""
+    one that stopped lists each bundle it added since on a line of its own."""
     cache = {}
     for directory in directories:
-        root = Path(directory)
+        root = Path(directory).resolve()
         try:
             data = json.loads((root / 'bundle-index.json').read_text(encoding='utf-8'))
             entries = data['bundles'] if data['schemaVersion'] == 1 else []
         except (OSError, ValueError, KeyError, TypeError):
             entries = []
+        entries = list(entries) if isinstance(entries, list) else []
+        try:
+            lines = (root / PARTIAL_INDEX).read_text(encoding='utf-8').splitlines()
+        except (OSError, ValueError):
+            lines = []
+        for line in lines:
             try:
-                lines = (root / PARTIAL_INDEX).read_text(encoding='utf-8').splitlines()
-            except (OSError, ValueError):
-                lines = []
-            for line in lines:
-                try:
-                    entries.append(json.loads(line))
-                except ValueError:
-                    pass  # The build stopped while writing this line.
-        for entry in entries if isinstance(entries, list) else []:
+                entries.append(json.loads(line))
+            except ValueError:
+                pass  # The build stopped while writing this line.
+        for entry in entries:
             if isinstance(entry, dict) and isinstance(entry.get('logical'), str):
                 cache.setdefault(entry['logical'].casefold(), []).append((entry, root))
     return cache
@@ -74,13 +89,13 @@ def input_fingerprint(items, source, hash_file, approved_pairs):
     return input_fingerprints(items, source, hash_file, approved_pairs)[0]
 
 
-def cached_bundle(cache, relative, original_hash, fingerprints):
+def cached_bundle(cache, relative, original_hash, fingerprints, hash_file=digest):
     for entry, directory in cache.get(relative.casefold(), []):
         try:
             if entry.get('inputFingerprint') not in fingerprints or entry['sourceSha256'] != original_hash:
                 continue
             file = checked_file(directory, entry['replacement'])
-            if file.is_file() and digest(file) == entry['replacementSha256']:
+            if file.is_file() and hash_file(file) == entry['replacementSha256']:
                 return {**entry, 'inputFingerprint': fingerprints[0]}, file
         except (KeyError, TypeError, ValueError, OSError):
             continue  # An unusable entry is rebuilt like a missing one.
@@ -88,6 +103,23 @@ def cached_bundle(cache, relative, original_hash, fingerprints):
 
 
 def build_bundles(request):
+    """hashStore names the file that remembers content hashes between builds. A dry run
+    reads it and writes nothing; a build of the whole library keeps what it met."""
+    hashes = FileHashes(request.get('hashStore'))
+    dry_run = request.get('dryRun') is True
+    scoped = request.get('scopeSources') is not None or request.get('scopeSource') is not None
+    try:
+        result = _build(request, hashes)
+    except BaseException:
+        if not dry_run:
+            hashes.save(only_used=False)  # What a failed build read is still true of those files.
+        raise
+    if not dry_run:
+        hashes.save(only_used=not scoped)
+    return {**result, 'filesRead': hashes.read}
+
+
+def _build(request, hashes):
     source = Path(request["source"]).resolve(strict=True)
     roots = game_roots(request.get("gamePath"))
     if not roots:
@@ -95,9 +127,15 @@ def build_bundles(request):
     game = Path(request["gamePath"]).resolve(strict=True)
     # A dry run plans a full build and reports what it would leave out, without writing.
     dry_run = request.get('dryRun') is True
+    scopes = request.get('scopeSources')
+    if scopes is None and request.get('scopeSource') is not None:
+        scopes = [request['scopeSource']]
+    scoped = scopes is not None
+    # A patch for the running game is a new directory. A build of the library works in its
+    # directory, which may hold an earlier build.
     output = None if dry_run else Path(request["output"]).resolve()
-    if output and (output.exists() or output.is_relative_to(source) or source.is_relative_to(output) or output.is_relative_to(game.parent)):
-        raise ValueError("Output must be new and outside the game and Mod library")
+    if output and ((scoped and output.exists()) or output.is_relative_to(source) or source.is_relative_to(output) or output.is_relative_to(game.parent)):
+        raise ValueError("Output must be outside the game and Mod library, and new for a patch")
     inputs = source_files(source, max_files=100000)
     # A user confirmation approves exact resource pairs, including their bytes.
     # Changed files and ordinary standalone conversions still reject overlaps.
@@ -108,7 +146,7 @@ def build_bundles(request):
         approved_pairs = {tuple(sorted((item['file'], item['sha256']) for item in pair)) for pair in deployment.get('approvedResourcePairs', [])}
         priority = {name: index for index, name in enumerate(deployment.get('modOrder', []))}
         inputs.sort(key=lambda file: (priority.get(file.relative_to(source).parts[0], -1), file.as_posix()))
-    bindings = read_bindings(source, max_manifests=10000)
+    bindings = read_bindings(source, max_manifests=10000, known=set(inputs))
     # Each top-level folder of a deployment is one Mod.
     excluded = request.get('excludeMods', [])
     if not isinstance(excluded, list) or len(excluded) > 10000 or any(not isinstance(value, str) for value in excluded):
@@ -124,20 +162,19 @@ def build_bundles(request):
         mod = file.relative_to(source).parts[0]
         if mod not in excluded:
             resources.append({'file': file, 'key': normalized(binding.get('target', file.name)), 'bundle': binding.get('bundle'), 'mod': mod})
-    hash_resource = lru_cache(maxsize=None)(digest)
-    # resumeDirectories are what interrupted builds left behind. A caller that
-    # passes the list, even empty, also gets this build's work kept on failure.
-    resumable = 'resumeDirectories' in request
+    hash_file = hashes.digest
+    hash_resource = lru_cache(maxsize=None)(hash_file)
+    # The bundles of the library's own directory come first: those are kept where they are.
+    # resumeDirectories and cacheDirectory are other builds whose bundles may be taken over.
     resume_directories = request.get('resumeDirectories', [])
     if not isinstance(resume_directories, list) or len(resume_directories) > 64 or any(not isinstance(value, str) or not value for value in resume_directories):
         raise ValueError('Invalid resume directory list')
-    cache = read_cache([*resume_directories, *([request['cacheDirectory']] if request.get('cacheDirectory') else [])])
+    own = [*([output] if output and not scoped else []), *([request['cacheDirectory']] if request.get('cacheDirectory') else [])]
+    cache = read_cache([*own[:1], *resume_directories, *own[1:]])
+    for directory in own:
+        hashes.learn(Path(directory) / '.qaqr-verified.tsv')
     # One patch may cover several toggled Mods (scopeSources); each must bind
     # unambiguously, or the caller retries them as separate patches.
-    scopes = request.get('scopeSources')
-    if scopes is None and request.get('scopeSource') is not None:
-        scopes = [request['scopeSource']]
-    scoped = scopes is not None
     if scoped and (not isinstance(scopes, list) or not scopes or len(scopes) > 1000):
         raise ValueError('Invalid scope list')
     scope_sources = [(Path(value).resolve(strict=True),) for value in scopes] if scoped else []
@@ -243,9 +280,9 @@ def build_bundles(request):
                         matched[item['file']] = item
             return selected, sorted(matched.values(), key=lambda item: position[item['file']])
         for index, (relative, original) in enumerate(selected_originals):
-            if resumable:
+            if not scoped:
                 report('scan', index, len(selected_originals))
-            before_hash = digest(original)
+            before_hash = hash_file(original)
             items = by_bundle.get(relative.casefold(), [])
             selected = None
             if not fully_bound:
@@ -254,7 +291,7 @@ def build_bundles(request):
                 # when those inputs changed.
                 selected, items = select_inputs(relative, original)
             fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs)
-            cached = cached_bundle(cache, relative, before_hash, fingerprints[relative])
+            cached = cached_bundle(cache, relative, before_hash, fingerprints[relative], hash_file)
             if cached:
                 entry, file = cached
                 reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix(), 'assets': remembered_assets(relative)}, file))
@@ -296,32 +333,52 @@ def build_bundles(request):
     skipped_mods = [{**entry, 'missing': entry['missing'][:8], 'ambiguous': entry['ambiguous'][:8]} for entry in skipped.values()]
     if dry_run:
         return {'success': True, 'dryRun': True, 'gameVersion': game_version(roots), 'skippedMods': skipped_mods, 'resourceCount': len(matches), 'bundleCount': len(loaded) + len(reused)}
-    output.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix='.qaqr-bundles-', dir=output.parent))
-    built = False
-    partial = (stage / PARTIAL_INDEX).open('w', encoding='utf-8') if resumable else None
+    in_place = not scoped
+    if in_place:
+        output.mkdir(parents=True, exist_ok=True)
+        stage = output
+        # Without its manifest the directory is not a build to launch from.
+        (stage / 'manifest.tsv').unlink(missing_ok=True)
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix='.qaqr-bundles-', dir=output.parent))
+    # A build that stops keeps what it added: the next one finds it listed here.
+    partial = (stage / PARTIAL_INDEX).open('a', encoding='utf-8') if in_place else None
     try:
+        if partial and partial.tell():
+            partial.write('\n')  # A build that was killed may have stopped in the middle of a line.
         bundles = []
-        def finished(entry):
-            # One line per finished bundle lets the next build take over from here.
+        def finished(entry, listed=False):
             bundles.append(entry)
-            if partial:
+            if partial and not listed:
                 partial.write(json.dumps(entry, ensure_ascii=False) + '\n')
                 partial.flush()
+        def place(target, write):
+            """A file appears under its name complete, or not at all."""
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + '.new')
+            temporary.unlink(missing_ok=True)
+            write(temporary)
+            unhindered(lambda: os.replace(temporary, target))
+        def take(file):
+            def write(temporary):
+                try:
+                    os.link(file, temporary)
+                except OSError:
+                    shutil.copyfile(file, temporary)
+            return write
         for index, (entry, file) in enumerate(reused):
-            if resumable and index % 64 == 0:
+            if in_place and index % 64 == 0:
                 report('reuse', index, len(reused))
             target = stage / entry['replacement']
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(file, target)
-            except OSError:
-                shutil.copyfile(file, target)
-            finished(entry)
+            # A bundle already in its place is left alone, so it stays known to the loader and to the next build.
+            if file != target:
+                place(target, take(file))
+            finished(entry, listed=file == target)
         for index, (relative, original, before_hash, targets) in enumerate(loaded):
-            if resumable:
+            if in_place:
                 report('build', index, len(loaded))
-            if digest(original) != before_hash:
+            if hash_file(original) != before_hash:
                 raise ValueError('Game resources changed during preparation')
             records, _, platforms, env = records_of(relative, original, return_env=True)
             by_target = {record['target']: record for record in records}
@@ -378,14 +435,11 @@ def build_bundles(request):
                             raise ValueError("Texture pixel round-trip check failed")
                 elif actual.m_Script.encode("utf-8", "surrogateescape") != file.read_bytes():
                     raise ValueError("Spine byte round-trip check failed")
-            if digest(original) != before_hash:
+            if hash_file(original) != before_hash:
                 raise ValueError("Game resources changed during preparation")
             replacement = 'bundles/' + relative
-            target = stage / replacement
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(encoded)
+            place(stage / replacement, lambda temporary: temporary.write_bytes(encoded))
             finished({"source": original.relative_to(game.parent).as_posix(), "replacement": replacement, "sourceSha256": before_hash, "replacementSha256": hashlib.sha256(encoded).hexdigest(), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}), "inputFingerprint": fingerprints[relative][0], "assets": remembered_assets(relative)})
-            built = True
         lines = ["QAQR-ARKNIGHTS-PATCH\t1" if scoped else "QAQR-ARKNIGHTS-BUNDLES\t1", "GAME\t" + str(game)]
         for bundle in bundles:
             fields = ["BUNDLE", bundle["source"], bundle["replacement"], bundle["sourceSha256"], bundle["replacementSha256"]]
@@ -394,15 +448,26 @@ def build_bundles(request):
             lines.append("\t".join(fields))
         for bundle in removed:
             lines.append('\t'.join(['REMOVE', bundle['source'], bundle['sourceSha256']]))
-        (stage / "manifest.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if in_place:
+            # What the library no longer needs goes, and with it what a stopped build left unfinished.
+            kept = {stage / bundle['replacement'] for bundle in bundles}
+            for directory, _, names in os.walk(stage / 'bundles', topdown=False):
+                for name in names:
+                    if Path(directory, name) not in kept:
+                        unhindered(Path(directory, name).unlink)
+                try:
+                    os.rmdir(directory)
+                except OSError:
+                    pass  # It still holds bundles.
+        place(stage / "manifest.tsv", lambda temporary: temporary.write_text("\n".join(lines) + "\n", encoding="utf-8"))
         if partial:
             partial.close()
-        stage.rename(output)
+        if not in_place:
+            stage.rename(output)
         return {"success": True, "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
         if partial:
             partial.close()
-        # A resumable build keeps the bundles it finished for the next attempt.
-        if not (resumable and built):
+        if not in_place:
             shutil.rmtree(stage, ignore_errors=True)
         raise

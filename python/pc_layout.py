@@ -1,6 +1,8 @@
 """PC resource paths, with downloaded bundles taking precedence over install data."""
 import json
+import os
 import re
+import stat
 import struct
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -164,15 +166,23 @@ def relative_path(value):
     return PurePosixPath(value).as_posix()
 
 
+def _linked(path):
+    try:
+        information = os.lstat(path)
+    except OSError:
+        return False  # Nothing is there; the caller finds that out.
+    return stat.S_ISLNK(information.st_mode) or getattr(information, 'st_reparse_tag', 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
 def checked_file(root, relative):
+    """The file at a relative path that has no parent references and passes through no link
+    below root, so it cannot lie outside root."""
     file = root / relative_path(relative)
     current = file
     while current != root:
-        if current.is_symlink() or (hasattr(current, 'is_junction') and current.is_junction()):
+        if _linked(current):
             raise ValueError('Linked resource is not supported')
         current = current.parent
-    if not file.resolve().is_relative_to(root.resolve()):
-        raise ValueError('Resource escaped its root')
     return file
 
 
@@ -286,16 +296,28 @@ def current_bundles(roots, ids, requested=()):
     return [found[key] for key in sorted(found)]
 
 
-def read_bindings(root, *, max_manifests=1000):
-    """Read metadata next to each imported Mod, including deployed Mod subfolders."""
+def read_bindings(root, *, max_manifests=1000, known=()):
+    """Read metadata next to each imported Mod, including deployed Mod subfolders.
+    known holds files a listing of root already found to be regular files reached through
+    no link (worker.source_files); only a bound file outside it is looked at on its own."""
     bindings = {}
-    manifests = sorted(root.rglob(RESOURCE_MANIFEST))
+    manifests = []
+    def visit(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_symlink() or entry.is_junction():
+                    if entry.name == RESOURCE_MANIFEST:
+                        raise ValueError('Linked resource is not supported')
+                elif entry.is_dir(follow_symlinks=False):
+                    if not entry.name.lower().startswith(('disable_', 'disabled_')):
+                        visit(entry.path)
+                elif entry.name == RESOURCE_MANIFEST:
+                    manifests.append(Path(entry.path))
+    visit(root)
+    manifests.sort()
     if len(manifests) > max_manifests:
         raise ValueError('Too many resource manifests')
     for manifest in manifests:
-        if any(part.lower().startswith(('disable_', 'disabled_')) for part in manifest.relative_to(root).parts[:-1]):
-            continue
-        checked_file(root, manifest.relative_to(root).as_posix())
         if manifest.stat().st_size > 8 * 1024 * 1024:
             raise ValueError('Resource manifest is too large')
         data = json.loads(manifest.read_text(encoding='utf-8'))
@@ -308,12 +330,12 @@ def read_bindings(root, *, max_manifests=1000):
             raise ValueError('Invalid resource manifest')
         assets = {str(key).casefold(): value for key, value in assets.items()}
         for item in data['resources']:
-            file = checked_file(manifest.parent, item['file'])
+            file = manifest.parent / relative_path(item['file'])
             bundle = relative_path(item['bundle'])
             target = relative_path(item['target'])
             if '/' in target or not bundle.lower().endswith('.ab'):
                 raise ValueError('Invalid resource binding')
-            if not file.is_file() or file in bindings:
+            if file in bindings or (file not in known and not checked_file(manifest.parent, item['file']).is_file()):
                 raise ValueError('Missing or duplicate resource binding')
             bindings[file] = {'bundle': bundle, 'target': target}
             paths = assets.get(bundle.casefold())
