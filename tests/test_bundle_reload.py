@@ -251,6 +251,22 @@ class ScopedReload(unittest.TestCase):
                     result = build_bundles({**request, 'output': str(root / 'reused')})
                     self.assertEqual(result['reusedBundleCount'], 2)
                     self.assertEqual(sorted(read), ['a.ab', 'char_002_amiya.ab'], 'Unbound resources are matched by reading the bundles')
+                    read.clear()
+                    indexed = {**request, 'output': str(root / 'reused')}
+                    (root / 'reused/bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': result['bundles']}))
+                    self.assertEqual(build_bundles(indexed)['reusedBundleCount'], 2)
+                    self.assertEqual(read, [], 'A loose resource must not cause another parse of unchanged originals')
+                    previous = (root / 'reused/bundle-targets.json').read_bytes()
+                    original = game.parent / entries['a']['source']
+                    original.write_bytes(b'new game version')
+                    check = build_bundles({**request, 'cacheDirectory': str(root / 'reused'), 'dryRun': True})
+                    self.assertEqual((read, check['bundleCount']), (['a.ab'], 2))
+                    self.assertEqual((root / 'reused/bundle-targets.json').read_bytes(), previous, 'A dry run never saves a new index')
+                    # The changed original now also has the loose file's target.
+                    with patch('bundle_builder.bundle_records', return_value=([{'target': 'a.png'}, {'target': 'char_002_amiya.png'}], [], [19])):
+                        with self.assertRaisesRegex(ValueError, 'Specify a bundle'):
+                            build_bundles(indexed)
+                    original.write_bytes(b'original a')
                     (source / 'char_002_amiya.png').write_bytes(b'edited')
                     with self.assertRaisesRegex(AssertionError, 'rebuild required: char_002_amiya.ab'):
                         build_bundles({**request, 'output': str(root / 'edited')})

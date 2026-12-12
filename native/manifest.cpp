@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <cwctype>
@@ -66,13 +67,23 @@ static std::vector<std::string> split(const std::string& line) {
     while (std::getline(stream, item, '\t')) fields.push_back(item);
     return fields;
 }
-static fs::path relativeFile(const std::string& value, const fs::path& root) {
+// Roots were checked with the manifest and game executable. Inspect each directory
+// below them once per read, even when thousands of bundles share the same parents.
+static fs::path relativeFile(const std::string& value, const fs::path& root, std::set<fs::path>& directories) {
     auto file = fs::path(wide(value));
     if (file.empty() || file.is_absolute() || file.has_root_name() || value.find(':') != std::string::npos || value.find('\0') != std::string::npos) throw std::runtime_error("Invalid relative resource path");
     for (auto& segment : file) if (segment == L".." || segment == L".") throw std::runtime_error("Traversal in manifest");
     auto result = (root / file).lexically_normal();
-    if (!within(result, root) || hasLink(result) || !fs::is_regular_file(result)) throw std::runtime_error("Manifest resource is missing or redirected");
+    if (!within(result, root)) throw std::runtime_error("Manifest resource is missing or redirected");
     if (result.extension() != L".ab") throw std::runtime_error("Only full AssetBundle files are supported");
+    for (auto parent = result.parent_path(); parent != root && directories.insert(parent).second; parent = parent.parent_path()) {
+        const DWORD flags = GetFileAttributesW(parent.c_str());
+        if (flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+            throw std::runtime_error("Manifest resource is missing or redirected");
+    }
+    const DWORD flags = GetFileAttributesW(result.c_str());
+    if (flags == INVALID_FILE_ATTRIBUTES || (flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)))
+        throw std::runtime_error("Manifest resource is missing or redirected");
     return result;
 }
 Manifest readManifest(const fs::path& file, bool verifyHashes) {
@@ -87,15 +98,17 @@ Manifest readManifest(const fs::path& file, bool verifyHashes) {
     Manifest result; result.partial = partial; result.file = fs::absolute(file); result.game = fs::path(wide(fields[1]));
     if (!result.game.is_absolute() || normalized(result.game.filename()) != normalized(L"Arknights.exe") || !fs::is_regular_file(result.game) || hasLink(result.game)) throw std::runtime_error("Invalid Arknights executable");
     if (within(file, result.game.parent_path())) throw std::runtime_error("Game directory must remain read-only");
-    std::map<std::wstring, bool> seen;
+    std::set<std::wstring> seen;
+    std::set<fs::path> directories;
+    const auto gameRoot = result.game.parent_path().lexically_normal(), outputRoot = result.file.parent_path().lexically_normal();
     while (next()) {
         if (line.empty()) continue;
         fields = split(line);
         const bool remove = partial && fields.size() == 3 && fields[0] == "REMOVE";
         if ((!remove && (fields.size() != 5 || fields[0] != "BUNDLE")) || result.entries.size() >= 4096) throw std::runtime_error("Invalid bundle entry");
-        Entry entry { relativeFile(fields[1], result.game.parent_path()), remove ? fs::path{} : relativeFile(fields[2], result.file.parent_path()), fields[remove ? 2 : 3], remove ? std::string{} : fields[4] };
-        if (!within(entry.source, result.game.parent_path() / L"Arknights_Data") || (!remove && within(entry.replacement, result.game.parent_path()))) throw std::runtime_error("Invalid bundle boundaries");
-        if (entry.sourceHash.size() != 64 || (!remove && entry.replacementHash.size() != 64) || !seen.emplace(normalized(entry.source), true).second) throw std::runtime_error("Invalid or duplicate bundle identity");
+        Entry entry { relativeFile(fields[1], gameRoot, directories), remove ? fs::path{} : relativeFile(fields[2], outputRoot, directories), fields[remove ? 2 : 3], remove ? std::string{} : fields[4] };
+        if (!within(entry.source, gameRoot / L"Arknights_Data") || (!remove && within(entry.replacement, gameRoot))) throw std::runtime_error("Invalid bundle boundaries");
+        if (entry.sourceHash.size() != 64 || (!remove && entry.replacementHash.size() != 64) || !seen.insert(normalized(entry.source)).second) throw std::runtime_error("Invalid or duplicate bundle identity");
         if (verifyHashes && (sha256(entry.source) != entry.sourceHash || (!remove && sha256(entry.replacement) != entry.replacementHash))) throw std::runtime_error("A game resource or generated bundle changed; prepare Mods again");
         result.entries.push_back(std::move(entry));
     }

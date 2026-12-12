@@ -56,6 +56,16 @@ class Scan(unittest.TestCase):
             checked_file(self.root, 'mod/linked/g.png')
         self.assertEqual(len(read_bindings(self.root)), 3, 'Nothing behind a link is read')
 
+    def test_deployed_files_and_bindings_use_one_listing(self):
+        scanned, manifests = [], []
+        real = os.scandir
+        with patch('os.scandir', lambda directory: scanned.append(Path(directory)) or real(directory)):
+            files = source_files(self.root, manifests=manifests)
+            bindings = read_bindings(self.root, known=set(files), manifests=manifests)
+        self.assertEqual(manifests, [self.root / 'mod' / RESOURCE_MANIFEST])
+        self.assertEqual(len(bindings), 3)
+        self.assertEqual(len(scanned), len(set(scanned)))
+
     def test_a_file_is_read_again_only_after_something_was_done_to_it(self):
         store, file = str(self.root.parent / 'hashes.tsv'), self.root / 'mod/a.png'
         first = FileHashes(store)

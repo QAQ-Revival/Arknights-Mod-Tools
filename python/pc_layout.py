@@ -296,12 +296,11 @@ def current_bundles(roots, ids, requested=()):
     return [found[key] for key in sorted(found)]
 
 
-def read_bindings(root, *, max_manifests=1000, known=()):
+def read_bindings(root, *, max_manifests=1000, known=(), manifests=None):
     """Read metadata next to each imported Mod, including deployed Mod subfolders.
     known holds files a listing of root already found to be regular files reached through
     no link (worker.source_files); only a bound file outside it is looked at on its own."""
     bindings = {}
-    manifests = []
     def visit(directory):
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -313,7 +312,10 @@ def read_bindings(root, *, max_manifests=1000, known=()):
                         visit(entry.path)
                 elif entry.name == RESOURCE_MANIFEST:
                     manifests.append(Path(entry.path))
-    visit(root)
+    # A managed deployment collects these in the same walk as its input files.
+    if manifests is None:
+        manifests = []
+        visit(root)
     manifests.sort()
     if len(manifests) > max_manifests:
         raise ValueError('Too many resource manifests')

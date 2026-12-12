@@ -93,16 +93,20 @@ class FileHashes:
         if handle in (None, INVALID_HANDLE):
             return _plain(file)
         try:
-            stream = os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), 'rb')
-        except OSError:
-            kernel32.CloseHandle(handle)
-            raise
-        with stream:
             stamp = _stamp(handle)
             value = self.known.get(stamp) if stamp else None
-            if value is None:
-                value = hashlib.file_digest(stream, 'sha256').hexdigest()
-                self.read += 1
+            if value is not None:
+                self.used[stamp] = value
+                return value
+            # The Python stream takes ownership only when we need to read the bytes.
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            handle = None
+        finally:
+            if handle is not None:
+                kernel32.CloseHandle(handle)
+        with os.fdopen(fd, 'rb') as stream:
+            value = hashlib.file_digest(stream, 'sha256').hexdigest()
+            self.read += 1
             if stamp:
                 self.known[stamp] = self.used[stamp] = value
             return value

@@ -36,7 +36,7 @@ def normalized(name):
     return re.sub(r"(?:\[alphe?\]|_alpha)(?=\.png$)", "[alpha]", name.lower().replace("#", "_").replace("@", "_")).removeprefix("illust_")
 
 
-def source_files(root, *, max_files=20000):
+def source_files(root, *, max_files=20000, manifests=None):
     """The resource files below root. Each directory is listed once and nothing is asked about
     a single file: a deployment of thirty thousand files is looked through by every build and
     every patch, and a question per file took longer than building the patch."""
@@ -45,6 +45,11 @@ def source_files(root, *, max_files=20000):
         with os.scandir(directory) as entries:
             for entry in entries:
                 name = entry.name.lower()
+                if manifests is not None and entry.name == RESOURCE_MANIFEST:
+                    if entry.is_symlink() or entry.is_junction() or not entry.is_file(follow_symlinks=False):
+                        raise ValueError("Invalid resource manifest")
+                    manifests.append(Path(entry.path))
+                    continue
                 if name.startswith(".") or name.startswith(("disable_", "disabled_")) or name in ("logs", "dump"):
                     continue
                 # Nothing below a link is reached, so no file found here lies outside root.

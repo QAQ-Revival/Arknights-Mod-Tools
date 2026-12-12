@@ -105,6 +105,7 @@ DWORD launch(const ark::Manifest& manifest, const ark::fs::path& runtime, const 
 }
 }
 int wmain(int argc, wchar_t** argv) {
+    bool checkingManifest = false;
     try {
         if (argc == 2 && std::wstring(argv[1]) == L"--status") { std::cout << "{\"success\":true,\"running\":" << (gameRunning() ? "true" : "false") << "}"; return 0; }
         if ((argc == 4 || argc == 6) && (std::wstring(argv[1]) == L"--reload" || std::wstring(argv[1]) == L"--runtime-status") && std::wstring(argv[2]) == L"--manifest") {
@@ -127,9 +128,13 @@ int wmain(int argc, wchar_t** argv) {
             if (std::wstring(argv[1]) != L"--launch" || !target || *target) throw std::runtime_error(usage);
             *target = true;
         }
+        // Only this stage can ask the manager to rebuild and retry. Once we
+        // reach launch(), even an error may mean the game is already running.
+        checkingManifest = true;
         const auto manifest = ark::readManifest(argv[3], false);
         const auto verified = ark::verifyManifest(manifest, std::wstring(argv[1]) == L"--check" && !changedOnly);
         if (manifest.partial && std::wstring(argv[1]) == L"--launch") throw std::runtime_error("Cannot launch from a partial reload patch");
+        checkingManifest = false;
         wchar_t executable[32768]{}; GetModuleFileNameW(nullptr, executable, 32768);
         auto runtime = ark::fs::path(executable).parent_path() / L"ArkRuntime.dll";
         if (!ark::fs::is_regular_file(runtime) || ark::hasLink(runtime)) throw std::runtime_error("Built runtime DLL is missing");
@@ -141,5 +146,10 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "{\"success\":true,\"pid\":" << pid << ",\"runtimePending\":true}";
         }
         return 0;
-    } catch (const std::exception& error) { std::cout << "{\"success\":false,\"error\":" << ark::jsonString(error.what()) << "}"; return 1; }
+    } catch (const std::exception& error) {
+        std::cout << "{\"success\":false,";
+        if (checkingManifest) std::cout << "\"code\":\"INVALID_MANIFEST\",";
+        std::cout << "\"error\":" << ark::jsonString(error.what()) << "}";
+        return 1;
+    }
 }

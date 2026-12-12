@@ -19,6 +19,7 @@ from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, c
 
 MAX_BUNDLES = 4096
 PARTIAL_INDEX = 'bundle-index.partial.jsonl'
+TARGET_INDEX = 'bundle-targets.json'
 
 
 def digest(file):
@@ -72,6 +73,19 @@ def read_cache(directories):
             if isinstance(entry, dict) and isinstance(entry.get('logical'), str):
                 cache.setdefault(entry['logical'].casefold(), []).append((entry, root))
     return cache
+
+
+def read_targets(directory):
+    """Names of every target in an original, including those no Mod uses yet.
+    A loose file can match more than one bundle. Remembering only the previous
+    matches would miss new or ambiguous bindings on the next build."""
+    try:
+        data = json.loads(checked_file(Path(directory), TARGET_INDEX).read_text(encoding='utf-8'))
+        if data.get('schemaVersion') == 1 and isinstance(data.get('bundles'), dict):
+            return data['bundles']
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
 
 
 def input_fingerprints(items, source, hash_file, approved_pairs):
@@ -136,17 +150,19 @@ def _build(request, hashes):
     output = None if dry_run else Path(request["output"]).resolve()
     if output and ((scoped and output.exists()) or output.is_relative_to(source) or source.is_relative_to(output) or output.is_relative_to(game.parent)):
         raise ValueError("Output must be outside the game and Mod library, and new for a patch")
-    inputs = source_files(source, max_files=100000)
     # A user confirmation approves exact resource pairs, including their bytes.
     # Changed files and ordinary standalone conversions still reject overlaps.
     marker = source / '.qaqr-m4a.json'
     deployment = json.loads(marker.read_text(encoding='utf-8')) if marker.is_file() else {}
+    deployed = deployment.get('owner') == 'qaqr-arknights-v1'
+    manifests = [] if deployed else None
+    inputs = source_files(source, max_files=100000, manifests=manifests)
     approved_pairs = set()
-    if deployment.get('owner') == 'qaqr-arknights-v1':
+    if deployed:
         approved_pairs = {tuple(sorted((item['file'], item['sha256']) for item in pair)) for pair in deployment.get('approvedResourcePairs', [])}
         priority = {name: index for index, name in enumerate(deployment.get('modOrder', []))}
         inputs.sort(key=lambda file: (priority.get(file.relative_to(source).parts[0], -1), file.as_posix()))
-    bindings = read_bindings(source, max_manifests=10000, known=set(inputs))
+    bindings = read_bindings(source, max_manifests=10000, known=set(inputs), manifests=manifests)
     # Each top-level folder of a deployment is one Mod.
     excluded = request.get('excludeMods', [])
     if not isinstance(excluded, list) or len(excluded) > 10000 or any(not isinstance(value, str) for value in excluded):
@@ -203,6 +219,21 @@ def _build(request, hashes):
     def records_of(relative, original, **options):
         found = aliases.get(relative.casefold())
         return bundle_records(original, **options, **({'aliases': found} if found else {}))
+    # One loose resource used to force a Unity parse of every original, even on
+    # a cache hit. The names depend on the original bytes, its logical name and
+    # any views of relocated assets. No Unity objects survive this lookup.
+    loose = any(not item['bundle'] for item in resources)
+    previous_targets = read_targets(own[0]) if loose and own else {}
+    scanned_targets = {}
+    def targets_of(relative, original, original_hash):
+        views = [(stem, sorted(paths)) for stem, paths in aliases.get(relative.casefold(), [])]
+        key = hashlib.sha256(json.dumps([relative, original_hash, views]).encode()).hexdigest()
+        names = scanned_targets.get(key, previous_targets.get(key))
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            records, _, _ = records_of(relative, original)
+            names = [record['target'] for record in records]
+        scanned_targets[key] = names
+        return names
     def remembered_assets(relative):
         """The assets a bundle holds and those of the bundles read as part of it."""
         own = current_assets.get(relative.casefold())
@@ -269,14 +300,13 @@ def _build(request, hashes):
             raise ValueError('Too many bundles in a single preparation')
         if scoped and affected.difference(relative.casefold() for relative, _ in selected_originals):
             raise ValueError('A previously loaded game bundle is missing; restart and prepare Mods against the current game version')
-        def select_inputs(relative, original):
-            records, _, _ = records_of(relative, original)
+        def select_inputs(relative, names):
             selected, matched = [], {}
-            for record in records:
-                for item in by_key.get(normalized(record['target']), []):
+            for target in names:
+                for item in by_key.get(normalized(target), []):
                     if not item['bundle'] or item['bundle'].casefold() == relative.casefold():
-                        selected.append((record['target'], item['file']))
-                        matches.setdefault(item['file'], []).append((relative, record['target']))
+                        selected.append((target, item['file']))
+                        matches.setdefault(item['file'], []).append((relative, target))
                         matched[item['file']] = item
             return selected, sorted(matched.values(), key=lambda item: position[item['file']])
         for index, (relative, original) in enumerate(selected_originals):
@@ -286,10 +316,7 @@ def _build(request, hashes):
             items = by_bundle.get(relative.casefold(), [])
             selected = None
             if not fully_bound:
-                # A resource without a binding goes to the bundle that has its name,
-                # so the bundle is read to learn its inputs. It is still only rebuilt
-                # when those inputs changed.
-                selected, items = select_inputs(relative, original)
+                selected, items = select_inputs(relative, targets_of(relative, original, before_hash))
             fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs)
             cached = cached_bundle(cache, relative, before_hash, fingerprints[relative], hash_file)
             if cached:
@@ -303,7 +330,8 @@ def _build(request, hashes):
                 if scoped and not items:
                     removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
                     continue
-                selected, _ = select_inputs(relative, original)
+                records, _, _ = records_of(relative, original)
+                selected, _ = select_inputs(relative, (record['target'] for record in records))
             if selected:
                 loaded.append((relative, original, before_hash, selected))
             elif scoped:
@@ -367,6 +395,9 @@ def _build(request, hashes):
                 except OSError:
                     shutil.copyfile(file, temporary)
             return write
+        if in_place and scanned_targets and scanned_targets != previous_targets:
+            index = json.dumps({'schemaVersion': 1, 'bundles': scanned_targets}, ensure_ascii=False)
+            place(stage / TARGET_INDEX, lambda temporary: temporary.write_text(index, encoding='utf-8'))
         for index, (entry, file) in enumerate(reused):
             if in_place and index % 64 == 0:
                 report('reuse', index, len(reused))
