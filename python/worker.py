@@ -348,7 +348,7 @@ def texture_image(record, merge_alpha=False):
     return image
 
 
-def export_selected(request, plans, payloads, requires_selection=False):
+def export_selected(request, plans, payloads, requires_selection=False, *, source_bindings=None):
     """Write an explicitly selected, already analyzed immutable payload set."""
     root = Path(request['source']).resolve(strict=True)
     output = Path(request['output']).resolve()
@@ -373,12 +373,27 @@ def export_selected(request, plans, payloads, requires_selection=False):
             raise ValueError("Invalid output path")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    scoped = [{'file': plan['target'], 'bundle': plan['bundle'], 'target': plan['resource']} for plan in plans if plan['id'] in selected_ids and plan['bundle']]
+    scoped = []
+    inherited = {}
+    for plan in plans:
+        if plan['id'] not in selected_ids or not plan['bundle']:
+            continue
+        item = {'file': plan['target'], 'bundle': plan['bundle'], 'target': plan['resource']}
+        if source_bindings:
+            original = source_bindings.get(root / plan['source'], {})
+            if original.get('appearanceAliases'):
+                item['appearanceAliases'] = original['appearanceAliases']
+            if original.get('assets') and original['bundle'].casefold() == plan['bundle'].casefold():
+                inherited[plan['bundle']] = original['assets']
+        scoped.append(item)
     if scoped:
         manifest = {'schemaVersion': 1, 'resources': scoped}
         # The game assets each bundle holds now find it again if an update moves them.
         known = bundle_assets(game_roots(request['gamePath'])) if request.get('gamePath') else None
         assets = {known[item['bundle'].casefold()][0]: known[item['bundle'].casefold()][1] for item in scoped if known and item['bundle'].casefold() in known}
+        for bundle, paths in inherited.items():
+            if not known or bundle.casefold() not in known:
+                assets[bundle] = paths
         if assets:
             manifest['bundleAssets'] = dict(sorted(assets.items()))
         (output / RESOURCE_MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -400,8 +415,10 @@ def run(request, *, payload_sink=None):
             raise ValueError("Output must be a new, separate directory")
         if request.get("gamePath") and output.is_relative_to(Path(request["gamePath"]).resolve().parent):
             raise ValueError("Game directory is read-only")
-    inputs = source_files(root)
-    bindings = read_bindings(root, known=set(inputs))
+    manifests = []
+    inputs = source_files(root, manifests=manifests)
+    managed = request if 'bindings' in request else None
+    bindings = read_bindings(root, known=set(inputs), manifests=manifests, managed=managed, include_aliases=True)
     bundles = [file for file in inputs if file.suffix.lower() in BUNDLE_EXTS]
     ids = {match.lower() for file in inputs for match in CHARACTER.findall(file.name)}
     ids.update(character_hints(request))
@@ -528,8 +545,8 @@ def run(request, *, payload_sink=None):
         warnings.append({"code": "unmatched"})
     if payload_sink is not None:
         payload_sink.update(payloads)
-    selected_ids = export_selected(request, plans, payloads, bool(bundles)) if output else set()
-    return {'success': True, 'kind': 'bundle' if bundles else 'm4a', 'platforms': sorted(platforms), 'plans': plans, 'warnings': warnings, 'matched': sum(p['matched'] for p in plans), 'renamed': sum(p['changed'] for p in plans), 'written': len(selected_ids), 'baselineCount': len(baseline), 'baselineFingerprint': baseline_fingerprint}
+    selected_ids = export_selected(request, plans, payloads, bool(bundles), source_bindings=bindings if not bundles else None) if output else set()
+    return {'success': True, **({'managedBindingsVersion': 1} if managed is not None else {}), 'kind': 'bundle' if bundles else 'm4a', 'platforms': sorted(platforms), 'plans': plans, 'warnings': warnings, 'matched': sum(p['matched'] for p in plans), 'renamed': sum(p['changed'] for p in plans), 'written': len(selected_ids), 'baselineCount': len(baseline), 'baselineFingerprint': baseline_fingerprint}
 
 
 def serve():
@@ -575,7 +592,13 @@ if __name__ == "__main__" and "--serve" in sys.argv:
     serve()
 elif __name__ == "__main__":
     try:
-        request = json.loads(sys.stdin.buffer.read(1024 * 1024).decode("utf-8"))
+        # Scoped operations may carry several complete binding documents.
+        limit = 32 * 1024 * 1024
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Worker request exceeds 32 MiB")
+        request = json.loads(raw.decode("utf-8"))
+        del raw
         with contextlib.redirect_stdout(sys.stderr):
             result = run(request)
     except Exception as error:

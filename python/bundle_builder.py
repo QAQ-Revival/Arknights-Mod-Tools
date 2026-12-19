@@ -193,8 +193,17 @@ def _build(request, hashes):
     # unambiguously, or the caller retries them as separate patches.
     if scoped and (not isinstance(scopes, list) or not scopes or len(scopes) > 1000):
         raise ValueError('Invalid scope list')
-    scope_sources = [(Path(value).resolve(strict=True),) for value in scopes] if scoped else []
-    scope_sources = [(scope, read_bindings(scope)) for scope, in scope_sources]
+    supplied = request.get('scopeBindings')
+    if 'scopeBindings' in request and (not scoped or not isinstance(supplied, list) or len(supplied) != len(scopes)):
+        raise ValueError('Invalid scope bindings')
+    scope_sources = []
+    for index, value in enumerate(scopes or ()):
+        scope = Path(value).resolve(strict=True)
+        documents = []
+        inputs_in_scope = source_files(scope, manifests=documents)
+        found = read_bindings(scope, known=set(inputs_in_scope), manifests=documents,
+                              managed=supplied[index] if supplied is not None else None)
+        scope_sources.append((scope, found, inputs_in_scope))
     # A game update may move a bundle's assets into another bundle. The assets
     # it held, remembered by the Mod, by earlier builds or by the manifest the
     # game kept from before the update, lead to the bundle that holds them now.
@@ -205,7 +214,7 @@ def _build(request, hashes):
         for entry, _ in entries:
             if isinstance(entry.get('assets'), dict):
                 remembered.update((str(key).casefold(), paths) for key, paths in entry['assets'].items() if isinstance(paths, list))
-    all_bindings = [*bindings.values(), *(binding for _, found in scope_sources for binding in found.values())]
+    all_bindings = [*bindings.values(), *(binding for _, found, _ in scope_sources for binding in found.values())]
     remembered.update((binding['bundle'].casefold(), binding['assets']) for binding in all_bindings if binding.get('assets'))
     moved = relocations(roots, {binding['bundle'] for binding in all_bindings}, remembered)
     aliases = {}
@@ -246,8 +255,8 @@ def _build(request, hashes):
         if not isinstance(previous, list) or len(previous) > MAX_BUNDLES:
             raise ValueError('Invalid affected bundle list')
         affected.update(relative_path(value).casefold() for value in previous)
-        for scope, scope_bindings in scope_sources:
-            scope_files = [file for file in source_files(scope) if file.suffix.lower() in ('.png', '.skel', '.atlas', '.json')]
+        for scope, scope_bindings, inputs_in_scope in scope_sources:
+            scope_files = [file for file in inputs_in_scope if file.suffix.lower() in ('.png', '.skel', '.atlas', '.json')]
             def scope_bundle(file):
                 bundle = scope_bindings.get(file, {}).get('bundle')
                 return moved[bundle][0] if bundle in moved else bundle
@@ -495,7 +504,7 @@ def _build(request, hashes):
             partial.close()
         if not in_place:
             stage.rename(output)
-        return {"success": True, "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
+        return {"success": True, **({"managedBindingsVersion": 1} if supplied is not None else {}), "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
         if partial:
             partial.close()

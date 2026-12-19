@@ -296,11 +296,48 @@ def current_bundles(roots, ids, requested=()):
     return [found[key] for key in sorted(found)]
 
 
-def read_bindings(root, *, max_manifests=1000, known=(), manifests=None):
+def read_bindings(root, *, max_manifests=1000, known=(), manifests=None, managed=None, include_aliases=False):
     """Read metadata next to each imported Mod, including deployed Mod subfolders.
     known holds files a listing of root already found to be regular files reached through
     no link (worker.source_files); only a bound file outside it is looked at on its own."""
     bindings = {}
+
+    def add(parent, items, assets, supplied=False):
+        if not isinstance(items, list) or len(items) > 20000 or not isinstance(assets, dict):
+            raise ValueError('Invalid resource manifest')
+        assets = {str(key).casefold(): value for key, value in assets.items()}
+        seen = set() if supplied else None
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError('Invalid resource binding')
+            file = parent / relative_path(item.get('file'))
+            bundle = relative_path(item.get('bundle'))
+            target = relative_path(item.get('target'))
+            if '/' in target or not bundle.lower().endswith('.ab'):
+                raise ValueError('Invalid resource binding')
+            if supplied:
+                # Manager input can only describe files in the link-free scan.
+                # It cannot introduce a new path. Physical bindings win, just
+                # as they do for preview-index.
+                if file in seen:
+                    raise ValueError('Duplicate managed binding')
+                seen.add(file)
+                if file in bindings or file not in known:
+                    continue
+            elif file in bindings or (file not in known and not checked_file(parent, item['file']).is_file()):
+                raise ValueError('Missing or duplicate resource binding')
+            binding = bindings[file] = {'bundle': bundle, 'target': target}
+            paths = assets.get(bundle.casefold())
+            if isinstance(paths, list) and 0 < len(paths) <= 10000 and all(isinstance(path, str) and path for path in paths):
+                binding['assets'] = paths
+            if include_aliases and item.get('appearanceAliases') is not None:
+                aliases = item['appearanceAliases']
+                if not isinstance(aliases, list) or len(aliases) > 32 or any(
+                        not isinstance(alias, str) or not 0 < len(alias) <= 512 or any(ord(c) < 32 for c in alias)
+                        for alias in aliases):
+                    raise ValueError('Invalid appearance aliases')
+                binding['appearanceAliases'] = aliases
+
     def visit(directory):
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -323,24 +360,11 @@ def read_bindings(root, *, max_manifests=1000, known=(), manifests=None):
         if manifest.stat().st_size > 8 * 1024 * 1024:
             raise ValueError('Resource manifest is too large')
         data = json.loads(manifest.read_text(encoding='utf-8'))
-        if data.get('schemaVersion') != 1 or not isinstance(data.get('resources'), list) or len(data['resources']) > 20000:
+        if not isinstance(data, dict) or data.get('schemaVersion') != 1:
             raise ValueError('Invalid resource manifest')
-        # Optional: the game asset paths each bundle held when the Mod was made,
-        # which find the bundle again if a game update moves those assets.
-        assets = data.get('bundleAssets', {})
-        if not isinstance(assets, dict):
-            raise ValueError('Invalid resource manifest')
-        assets = {str(key).casefold(): value for key, value in assets.items()}
-        for item in data['resources']:
-            file = manifest.parent / relative_path(item['file'])
-            bundle = relative_path(item['bundle'])
-            target = relative_path(item['target'])
-            if '/' in target or not bundle.lower().endswith('.ab'):
-                raise ValueError('Invalid resource binding')
-            if file in bindings or (file not in known and not checked_file(manifest.parent, item['file']).is_file()):
-                raise ValueError('Missing or duplicate resource binding')
-            bindings[file] = {'bundle': bundle, 'target': target}
-            paths = assets.get(bundle.casefold())
-            if isinstance(paths, list) and 0 < len(paths) <= 10000 and all(isinstance(path, str) and path for path in paths):
-                bindings[file]['assets'] = paths
+        add(manifest.parent, data.get('resources'), data.get('bundleAssets', {}))
+    if managed is not None:
+        if not isinstance(managed, dict):
+            raise ValueError('Invalid managed bindings')
+        add(root, managed.get('bindings'), managed.get('bindingAssets', {}), supplied=True)
     return bindings
