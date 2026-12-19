@@ -389,6 +389,9 @@ def run(request, *, payload_sink=None):
     if request.get("action") == "build-bundles":
         from bundle_builder import build_bundles
         return build_bundles(request)
+    if request.get("action") in ("preview-index", "preview-extract"):
+        import preview
+        return preview.index(request) if request["action"] == "preview-index" else preview.extract(request)
     root = Path(request["source"]).resolve(strict=True)
     roots = game_roots(request.get("gamePath"))
     output = Path(request["output"]).resolve() if request.get("output") else None

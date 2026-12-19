@@ -1,0 +1,183 @@
+import json, os, struct, sys, tempfile, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(os.environ.get('QAQR_ARKNIGHTS_TOOLS', Path(__file__).resolve().parents[1])) / 'python'))
+import preview, spine
+
+
+def varint(value):
+    out = bytearray()
+    value &= 0xFFFFFFFF
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def string(value):
+    if value is None:
+        return b'\x00'
+    data = value.encode()
+    return varint(len(data) + 1) + data
+
+
+def floats(*values):
+    return b''.join(struct.pack('>f', value) for value in values)
+
+
+def skeleton(version='3.8.99', tail=b''):
+    """A binary skeleton: a root bone, a slot with a region and a rotating animation."""
+    data = string('hash') + string(version) + floats(0, 0, 100, 100) + b'\x00'
+    data += varint(1) + string('body')  # string table
+    data += varint(1) + string('root') + floats(0, 0, 0, 1, 1, 0, 0, 10) + varint(0) + b'\x00'  # bones
+    data += varint(1) + string('slot') + varint(0) + bytes.fromhex('ffffffff') + bytes.fromhex('ffffffff') + varint(1) + varint(1)  # slots, blend additive
+    data += varint(0) * 3  # ik, transform, path
+    data += varint(1) + varint(0) + varint(1) + varint(1) + varint(0) + b'\x00' + varint(0) + floats(0, 1, 2, 1, 1, 20, 30) + bytes.fromhex('ff8000ff')  # default skin
+    data += varint(0) + varint(0)  # skins, events
+    data += varint(1) + string('Idle') + varint(0) + varint(1) + varint(0) + varint(1) + b'\x00' + varint(2)
+    data += floats(0, 0) + b'\x02' + floats(0.25, 0, 0.75, 1) + floats(1, 90)
+    data += varint(0) * 6
+    return data + tail
+
+
+class SpineFiles(unittest.TestCase):
+    def test_binary_skeleton_reads_as_spine_json(self):
+        data = spine.read_skeleton(skeleton())
+        self.assertEqual(data['skeleton']['spine'], '3.8.99')
+        self.assertEqual(data['bones'][0]['name'], 'root')
+        self.assertEqual(data['slots'][0], {'name': 'slot', 'bone': 'root', 'color': 'ffffffff', 'attachment': 'body', 'blend': 'additive'})
+        region = data['skins'][0]['attachments']['slot']['body']
+        self.assertEqual((region['type'], region['x'], region['y'], region['width'], region['height'], region['color']), ('region', 1, 2, 20, 30, 'ff8000ff'))
+        self.assertEqual(data['animations']['Idle']['bones']['root']['rotate'], [{'time': 0, 'angle': 0, 'curve': [0.25, 0, 0.75, 1]}, {'time': 1, 'angle': 90}])
+
+    def test_other_versions_and_damaged_skeletons_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'Unsupported Spine version 4.1'):
+            spine.read_skeleton(skeleton('4.1.00'))
+        with self.assertRaisesRegex(ValueError, 'trailing'):
+            spine.read_skeleton(skeleton(tail=b'\x00'))
+        with self.assertRaisesRegex(ValueError, 'ends early|Invalid count'):
+            spine.read_skeleton(skeleton()[:-9])
+        self.assertTrue(spine.is_binary_skeleton(skeleton()))
+        self.assertFalse(spine.is_binary_skeleton(b'{"skeleton": {}}'))
+
+    def test_atlas_regions_keep_rotation_trim_and_page(self):
+        atlas = spine.read_atlas('\npage1.png\nsize: 64,32\nformat: RGBA8888\nfilter: Linear,Linear\nrepeat: none\na\n  rotate: true\n  xy: 2, 4\n  size: 10, 20\n  orig: 12, 24\n  offset: 1, 2\n  index: -1\n\npage2.png\nsize: 16,16\nb\n  rotate: 180\n  xy: 0, 0\n  size: 4, 4\n')
+        self.assertEqual([page['name'] for page in atlas['pages']], ['page1.png', 'page2.png'])
+        self.assertEqual(atlas['regions'][0], {'name': 'a', 'page': 0, 'rotate': 90, 'index': -1, 'x': 2, 'y': 4, 'width': 10, 'height': 20, 'originalWidth': 12, 'originalHeight': 24, 'offsetX': 1, 'offsetY': 2})
+        self.assertEqual((atlas['regions'][1]['page'], atlas['regions'][1]['rotate'], atlas['regions'][1]['originalWidth']), (1, 180, 4))
+
+
+class LooseMod(unittest.TestCase):
+    def setUp(self):
+        base = Path(os.environ.get('QAQR_TEST_TMP', tempfile.gettempdir())).resolve()
+        self.temp = tempfile.TemporaryDirectory(dir=base)
+        self.root = Path(self.temp.name) / 'mod'
+        self.output = Path(self.temp.name) / 'preview'
+        assert self.root.parent.is_relative_to(base)
+        files = self.root / 'resources'
+        files.mkdir(parents=True)
+        from PIL import Image
+        (files / 'dyn_illust_char_001_demo.skel').write_bytes(skeleton())
+        (files / 'dyn_illust_char_001_demo.atlas').write_text('\ndyn_illust_char_001_demo.png\nsize: 4,4\nbody\n  rotate: false\n  xy: 0, 0\n  size: 4, 4\n')
+        Image.new('RGBA', (4, 4), (255, 0, 0, 255)).save(files / 'dyn_illust_char_001_demo.png')
+        Image.new('RGB', (2, 2), (128, 0, 0)).save(files / 'dyn_illust_char_001_demo[alpha].png')
+        Image.new('RGBA', (3, 3), (0, 0, 255, 255)).save(files / 'illust_char_001_demo.png')
+        (files / 'voice.wav').write_bytes(b'RIFF\x00\x00\x00\x00WAVE')
+        (files / 'build_char_001_demo.skel').write_bytes(skeleton())
+        (self.root / 'preview.png').write_bytes(b'not part of the Mod')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_models_pictures_and_audio_are_listed_and_written(self):
+        index = preview.index({'source': str(self.root)})
+        kinds = {item['name']: (item['kind'], item.get('category')) for item in index['items']}
+        self.assertEqual(kinds, {'dyn_illust_char_001_demo': ('spine', 'dynamic'), 'build_char_001_demo': ('spine', 'chibi'), 'illust_char_001_demo.png': ('image', 'illustration'), 'voice.wav': ('audio', None)})
+        model = next(item for item in index['items'] if item['name'] == 'dyn_illust_char_001_demo')
+        self.assertNotIn('borrowed', model)
+        partial = next(item for item in index['items'] if item['name'] == 'build_char_001_demo')
+        self.assertTrue(partial['borrowed'])
+        ids = [model['id'], partial['id']] + [item['id'] for item in index['items'] if item['kind'] == 'audio']
+        results = preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ids})['results']
+        written = self.output / model['id']
+        description = json.loads((written / 'model.json').read_text(encoding='utf-8'))
+        self.assertEqual(description['skeleton']['slots'][0]['attachment'], 'body')
+        self.assertEqual(description['atlas']['pages'][0]['image'], 'page1.png')
+        from PIL import Image
+        with Image.open(written / 'page1.png') as page:
+            # The separate alpha texture is scaled to the page and taken from its red channel.
+            self.assertEqual(page.getpixel((0, 0)), (255, 0, 0, 128))
+        self.assertIn('game path', results[partial['id']]['error'])
+        self.assertEqual(results[ids[2]], {'audio': 'audio.wav', 'type': 'audio/wav'})
+        # A finished item is read back, not written again.
+        (written / 'page1.png').unlink()
+        self.assertEqual(preview.extract({'source': str(self.root), 'output': str(self.output), 'items': [model['id']]})['results'][model['id']]['model'], 'model.json')
+        self.assertFalse((written / 'page1.png').exists())
+
+    def test_requests_outside_the_listing_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'Invalid preview selection'):
+            preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ['../x']})
+        with self.assertRaisesRegex(ValueError, 'outside the Mod'):
+            preview.extract({'source': str(self.root), 'output': str(self.root / 'out'), 'items': ['0' * 16]})
+        self.assertEqual(preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ['0' * 16]})['results']['0' * 16], {'error': 'missing'})
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+def fsb5_bank(packets, crc, samples, codec=15, channels=1):
+    """One sound: header, sample header with its Vorbis setup CRC chunk, then size-prefixed packets."""
+    data = b''.join(struct.pack('<H', len(packet)) + packet for packet in packets)
+    chunk = struct.pack('<I', (4 << 1) | (11 << 25)) + struct.pack('<I', crc)
+    sample = struct.pack('<Q', 1 | (8 << 1) | ((channels - 1) << 5) | (samples << 34)) + chunk
+    header = b'FSB5' + struct.pack('<6I', 1, 1, len(sample), 0, len(data), codec) + bytes(32)
+    return header + sample + data
+
+
+def ogg_pages(data):
+    import fsb5
+    pages, position = [], 0
+    while position < len(data):
+        assert data[position:position + 4] == b'OggS'
+        count = data[position + 26]
+        lacing = data[position + 27:position + 27 + count]
+        size = 27 + count + sum(lacing)
+        page = bytearray(data[position:position + size])
+        crc = struct.unpack_from('<I', page, 22)[0]
+        page[22:26] = bytes(4)
+        assert fsb5.ogg_crc(page) == crc
+        pages.append((struct.unpack_from('<q', page, 6)[0], page[5], bytes(lacing), bytes(page[27 + count:])))
+        position += size
+    return pages
+
+
+class FmodVorbis(unittest.TestCase):
+    def test_vorbis_clips_become_ogg_with_their_setup_header_and_length(self):
+        import fsb5
+        crc, setup = next((crc, setup) for crc, setup in fsb5.setup_headers().items() if len(fsb5.long_modes(setup, 1)) == 2)
+        modes = fsb5.long_modes(setup, 1)
+        packets = [bytes([mode << 1]) + bytes(size) for mode, size in ((0, 10), (1, 300), (1, 20), (0, 5))]
+        blocks = [2048 if modes[packet[0] >> 1] else 256 for packet in packets]
+        granules = [0]
+        for previous, block in zip(blocks, blocks[1:]):
+            granules.append(granules[-1] + (block + previous) // 4)
+        samples = granules[-1] - 7
+        suffix, data = fsb5.decode(fsb5_bank(packets, crc, samples))
+        self.assertEqual(suffix, '.ogg')
+        pages = ogg_pages(data)
+        self.assertTrue(pages[0][3].startswith(b'\x01vorbis'))
+        self.assertTrue(pages[1][3].startswith(b'\x03vorbis') and pages[1][3].endswith(setup))
+        self.assertEqual(pages[0][1], 2)
+        self.assertEqual(pages[-1][1] & 4, 4)
+        # The final page trims the last block to the clip's true length.
+        self.assertEqual(pages[-1][0], samples)
+        body = b''.join(page[3] for page in pages[2:])
+        self.assertEqual(body, b''.join(packets))
+
+    def test_unknown_setups_and_other_codecs_are_left_undecoded(self):
+        import fsb5
+        unknown = next(value for value in range(1, 1 << 32) if value not in fsb5.setup_headers())
+        self.assertEqual(fsb5.decode(fsb5_bank([b'\x00\x00'], unknown, 10)), (None, 'vorbisSetup'))
+        self.assertEqual(fsb5.decode(fsb5_bank([b'\x00\x00'], unknown, 10, codec=2)), (None, 'codec'))
