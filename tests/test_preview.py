@@ -103,11 +103,13 @@ class LooseMod(unittest.TestCase):
         self.assertNotIn('borrowed', model)
         # Files a generated card picture may replace: atlas pages and effect textures.
         self.assertEqual(index['atlasFiles'], ['resources/char_001_demo__texture_glow.png', 'resources/dyn_illust_char_001_demo.png', 'resources/dyn_illust_char_001_demo[alpha].png'])
+        # Only card pictures ask whether the root picture is a page (it reads large images).
         # preview.png here is not a picture; a page saved smaller counts as the page it shows.
-        self.assertFalse(index['previewIsAtlas'])
+        self.assertNotIn('previewIsAtlas', index)
+        self.assertFalse(preview.index({'source': str(self.root), 'checkPreview': True})['previewIsAtlas'])
         from PIL import Image
         Image.open(self.root / 'resources' / 'char_001_demo__texture_glow.png').resize((8, 8)).save(self.root / 'preview.png')
-        self.assertTrue(preview.index({'source': str(self.root)})['previewIsAtlas'])
+        self.assertTrue(preview.index({'source': str(self.root), 'checkPreview': True})['previewIsAtlas'])
         ids = [model['id']] + [item['id'] for item in index['items'] if item['kind'] == 'audio']
         results = preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ids})['results']
         written = self.output / model['id']

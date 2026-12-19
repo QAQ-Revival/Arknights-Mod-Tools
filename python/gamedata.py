@@ -81,3 +81,44 @@ def voice_titles(roots):
     """Voice line titles (任命助理, 交谈1, …) by '<word key>/<voice id>', casefolded: the word
     key names the voice bundle (char_002_amiya, char_003_kalts_boc#6), the voice id its clip."""
     return _voice_titles(tuple(roots))
+
+
+# CharPatchTable: 0 infos, (operator id, PatchInfo{0 tmplIds, 1 default}); 1 patchChars, (id, CharacterData).
+# CharacterTable: 0 entries, (id, CharacterData). CharacterData: 26 profession (int32).
+PATCH_INFOS, PATCH_CHARS, PROFESSION = 0, 1, 26
+PROFESSIONS = {1: 'warrior', 2: 'sniper', 4: 'tank', 8: 'medic', 16: 'support', 32: 'caster', 64: 'special', 512: 'pioneer'}
+
+
+@lru_cache(maxsize=2)
+def _forms(roots):
+    patch = table_bytes(list(roots), 'char_patch_table')
+    if not patch:
+        return {}
+    fb = FlatBuffer(patch[128:])
+    root = fb.u32(0)
+    templates = {}
+    for entry in fb.vector(root, PATCH_INFOS):
+        info = fb.table(entry, 1)
+        ids = [bytes(fb.buf[position + 4:position + 4 + fb.u32(position)]).decode('utf-8') for position in fb.vector(info, 0)]
+        templates[fb.string(entry, 0)] = ids
+    professions = {}
+    for entry in fb.vector(root, PATCH_CHARS):
+        position = fb.field(fb.table(entry, 1), PROFESSION)
+        professions[fb.string(entry, 0)] = struct.unpack_from('<i', fb.buf, position)[0] if position else 0
+    wanted = {value for ids in templates.values() for value in ids} - set(professions)
+    if wanted:
+        table = table_bytes(list(roots), 'character_table')
+        if table:
+            fb = FlatBuffer(table[128:])
+            for entry in fb.vector(fb.u32(0), 0):
+                key = fb.string(entry, 0)
+                if key in wanted:
+                    position = fb.field(fb.table(entry, 1), PROFESSION)
+                    professions[key] = struct.unpack_from('<i', fb.buf, position)[0] if position else 0
+    return {operator: [(value, PROFESSIONS.get(professions.get(value), 'other')) for value in ids] for operator, ids in templates.items()}
+
+
+def operator_forms(roots):
+    """Operators with forms (Amiya: caster char_002_amiya, guard char_1001_amiya2, medic char_1037_amiya3),
+    from the game's char_patch_table and character_table: {operator id: [(form id, profession)]}."""
+    return _forms(tuple(roots))

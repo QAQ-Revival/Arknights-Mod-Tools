@@ -532,7 +532,41 @@ def run(request, *, payload_sink=None):
     return {'success': True, 'kind': 'bundle' if bundles else 'm4a', 'platforms': sorted(platforms), 'plans': plans, 'warnings': warnings, 'matched': sum(p['matched'] for p in plans), 'renamed': sum(p['changed'] for p in plans), 'written': len(selected_ids), 'baselineCount': len(baseline), 'baselineFingerprint': baseline_fingerprint}
 
 
-if __name__ == "__main__":
+def serve():
+    """Previews ask many small questions in a row; importing UnityPy alone takes most of a second.
+    With --serve the worker answers one JSON line per request on stdin, in order, until stdin closes.
+    A request may carry the manager's cacheKey of its source: the listing of that source is kept for
+    the next requests (the few most recent), so writing an item does not read the source again."""
+    import preview
+    listings = {}
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        message = {}
+        try:
+            message = json.loads(line.decode("utf-8"))
+            request = message["request"]
+            if request.get("action") not in ("preview-index", "preview-extract"):
+                raise ValueError("Only previews are served")
+            with contextlib.redirect_stdout(sys.stderr):
+                key = request.get("cacheKey")
+                contents = listings.pop(key, None) if key else None
+                if contents is None:
+                    contents = preview.Contents(request)
+                if key:
+                    listings[key] = contents
+                    while len(listings) > 3:
+                        listings.pop(next(iter(listings)))
+                result = preview.index(request, contents) if request["action"] == "preview-index" else preview.extract(request, contents)
+        except Exception as error:
+            result = {"success": False, "error": str(error)[:1000]}
+        sys.stdout.buffer.write(json.dumps({"id": message.get("id"), "result": result}, ensure_ascii=False).encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
+
+
+if __name__ == "__main__" and "--serve" in sys.argv:
+    serve()
+elif __name__ == "__main__":
     try:
         request = json.loads(sys.stdin.buffer.read(1024 * 1024).decode("utf-8"))
         with contextlib.redirect_stdout(sys.stderr):

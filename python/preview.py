@@ -79,7 +79,7 @@ def subject(name):
     entrance mark. # and @ stay as the game writes them."""
     stem = re.sub(r'\.(?:png|skel|json|atlas)$', '', name, flags=re.I)
     stem = re.sub(r'^(?:front_|back_|build_|(?:sp_|entry_)?dyn_(?:illust|portrait|entrance)_|illust_)', '', stem, flags=re.I)
-    return re.sub(r'_start(?=[#@]|$)', '', stem, flags=re.I)
+    return re.sub(r'_sp$', '', re.sub(r'_start(?=[#@]|$)', '', stem, flags=re.I), flags=re.I)
 
 
 def camera_views(objects, trees, resolve):
@@ -201,12 +201,15 @@ class Resource:
 
 
 def has_straight_alpha(picture):
-    """Whether a page without a material keeps colour in its transparent texels (straight alpha);
-    premultiplied pages are black there."""
+    """Whether a page keeps colour in its transparent texels (straight alpha) or is premultiplied.
+    The materials do not tell: most say premultiplied, yet the game's base chibis, dynamic
+    illustrations and some battle chibis are straight. Measured on the game's own pages, the
+    texels a premultiplied page leaves fully transparent are black (at most 0.07% carry colour
+    above 8, compression noise), those of a straight page are not (16% to 99%)."""
     from PIL import ImageChops
     r, g, b, a = picture.split()
     transparent = a.point(lambda value: 255 if value == 0 else 0)
-    coloured = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda value: 255 if value else 0)
+    coloured = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda value: 255 if value > 8 else 0)
     count = ImageChops.multiply(transparent, coloured).histogram()[255]
     return count > transparent.histogram()[255] // 100
 
@@ -252,6 +255,10 @@ class Contents:
             if not isinstance(characters, list) or not characters or len(characters) > 8 or any(not isinstance(value, str) or not CHARACTER.fullmatch(value) for value in characters) or not self.roots:
                 raise ValueError('Invalid game character selection')
             self.root = None
+            # An operator with forms (Amiya) brings the resources of each form.
+            import gamedata
+            forms = gamedata.operator_forms(self.roots)
+            characters = list(dict.fromkeys(value for character in characters for value in [character, *(form for form, _ in forms.get(character, []))]))
             self.read_bundles(game_character_bundles(self.roots, characters))
             self.finish()
             return
@@ -298,7 +305,31 @@ class Contents:
                 self.warnings.append({'code': 'bundleUnreadable', 'file': relative, 'detail': str(error)[:240]})
 
     def finish(self):
-        """Low-resolution copies (illust_..#12b, .._2b) of a picture the list already shows are left out."""
+        """Low-resolution copies (illust_..#12b, .._2b) of a picture the list already shows are left out.
+        Items of an operator with forms say which form (a profession) they belong to, and the
+        operator's own illustrations their elite stage (_1 default, _1+ elite 1, _2 elite 2)."""
+        if self.roots:
+            import gamedata
+            try:
+                professions = {form: profession for forms in gamedata.operator_forms(self.roots).values() for form, profession in forms}
+            except Exception as error:
+                self.warnings.append({'code': 'operatorForms', 'detail': str(error)[:240]})
+                professions = {}
+            for item in self.items:
+                owner = CHARACTER.search(item.get('subject') or PurePosixPath(item['source']).name)
+                if owner and owner.group(0).lower() in professions:
+                    item['form'] = professions[owner.group(0).lower()]
+        for item in self.items:
+            # Story portrait bundles name their pictures char_002_amiya_1 too; they are not elite art.
+            if item['source'].startswith(('avg/', 'game:avg/')):
+                item['category'] = 'storyPortrait'
+                continue
+            stage = re.fullmatch(r'(char_\d+_[a-z0-9]+)_(1\+?|2)', item.get('subject') or '', re.I) if item['kind'] == 'image' else None
+            if stage:
+                item['stage'] = stage.group(2)
+            # The special version of an outfit's art (sp_dyn_illust_…, …_sp).
+            if re.search(r'^sp_|_sp(?:\.png)?$', item['name'], re.I):
+                item['special'] = True
         stems = {key(re.sub(r'\.png$', '', item['name'], flags=re.I)) for item in self.items if item['kind'] == 'image'}
         def copy(item):
             stem = key(re.sub(r'\.png$', '', item['name'], flags=re.I))
@@ -468,12 +499,7 @@ class Contents:
                             continue
                         alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
                         used.update(item.path_id for item in (main, alpha) if item is not None)
-                        page = Resource(main.read().m_Name, relative, obj=main, alpha=Resource('', relative, obj=alpha) if alpha else None)
-                        # The game's Spine shaders take premultiplied colour, unless the material asks for
-                        # straight input or bleeds colour into the transparent texels (_USEBLEED_ON).
-                        properties = material.read_typetree()
-                        page.straight = dict(properties.get('m_SavedProperties', {}).get('m_Floats', [])).get('_StraightAlphaInput') == 1 or '_USEBLEED_ON' in (properties.get('m_ValidKeywords') or [])
-                        pages.append(page)
+                        pages.append(Resource(main.read().m_Name, relative, obj=main, alpha=Resource('', relative, obj=alpha) if alpha else None))
                     atlases.append((Resource(atlas.read().m_Name, relative, obj=atlas), pages))
                 if not atlases or any(not pages for _, pages in atlases):
                     self.warnings.append({'code': 'incompleteModel', 'file': relative, 'asset': skeleton.read().m_Name})
@@ -508,15 +534,20 @@ class Contents:
                 self.add({'id': item_id('picture', relative, main_id), 'kind': 'image', 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': relative, 'origin': 'mod' if self.root else 'game', 'alpha': True},
                          lambda out, resource=resource: self.write_picture(out, resource))
             for oid, tree in trees.items():
-                for group_index, group in enumerate(tree.get('spriteGroups', []) or []):
-                    sprites = [resolve(entry.get('sprite'), 'Sprite') for entry in group.get('sprites', [])]
-                    sprites = [sprite for sprite in sprites if sprite is not None]
-                    if len(sprites) < 2:
-                        continue
-                    used.update(sprite.path_id for sprite in sprites)
-                    name = next((sprite.read().m_Name for sprite in sprites if not re.match(r'^\d+\$', sprite.read().m_Name)), sprites[0].read().m_Name)
-                    self.add({'id': item_id('portrait', relative, oid, group_index), 'kind': 'portrait', 'name': name, 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'faces': len(sprites) - 1},
-                             lambda out, group=group, sprites=sprites: self.write_portrait(out, group, sprites))
+                # One story portrait per component; its sprite groups are variants of the figure (1$1…, 1$2…).
+                groups = []
+                for group in tree.get('spriteGroups', []) or []:
+                    entries = [(resolve(entry.get('sprite'), 'Sprite'), bool(entry.get('isWholeBody'))) for entry in group.get('sprites', [])]
+                    entries = [(sprite, whole) for sprite, whole in entries if sprite is not None]
+                    if len(entries) >= 2:
+                        groups.append((group, entries))
+                if not groups:
+                    continue
+                for _, entries in groups:
+                    used.update(sprite.path_id for sprite, _ in entries)
+                name = next((sprite.read().m_Name for sprite, _ in groups[0][1] if not re.match(r'^\d+\$', sprite.read().m_Name)), groups[0][1][0][0].read().m_Name)
+                self.add({'id': item_id('portrait', relative, oid), 'kind': 'portrait', 'name': re.sub(r'\$\d+$', '', name), 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'variants': len(groups)},
+                         lambda out, groups=groups: self.write_portrait(out, groups))
             for oid, obj in sorted(objects.items(), key=lambda entry: (entry[1].type.name, entry[0])):
                 kind = obj.type.name
                 # The pages a skeleton uses are part of it, not pictures of their own.
@@ -528,6 +559,8 @@ class Contents:
                 name = obj.read().m_Name
                 entry = {'id': item_id('object', relative, oid), 'kind': {'Texture2D': 'image', 'Sprite': 'image', 'TextAsset': 'text', 'AudioClip': 'audio'}[kind], 'name': name, 'type': kind, 'source': relative, 'origin': 'mod' if self.root else 'game', 'bundleObject': True}
                 if kind == 'AudioClip':
+                    # The clip's own record of its length lists it without decoding it.
+                    entry['length'] = round(float(obj.read().m_Length or 0), 3)
                     title = self.voice_title(relative, name)
                     if title:
                         entry['title'] = title
@@ -557,22 +590,26 @@ class Contents:
         save_png(picture, out / 'image.png')
         return {'image': 'image.png', 'width': picture.width, 'height': picture.height}
 
-    def write_portrait(self, out, group, sprites):
-        """A story portrait: the figure and its faces, each face where the figure shows it."""
-        pictures = [sprite_canvas(sprite) for sprite in sprites]
-        body_index = max(range(len(pictures)), key=lambda index: pictures[index].width * pictures[index].height)
-        body = pictures[body_index]
-        save_png(body, out / 'body.png')
-        faces = []
-        for index, picture in enumerate(pictures):
-            if index == body_index:
-                continue
-            name = f'face{len(faces) + 1}.png'
-            save_png(picture, out / name)
-            faces.append({'image': name, 'name': sprites[index].read().m_Name})
-        position, size = group.get('facePos', {}), group.get('faceSize', {})
-        return {'image': 'body.png', 'width': body.width, 'height': body.height, 'faces': faces,
-                'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}}
+    def write_portrait(self, out, groups):
+        """A story portrait: per variant the figure, and its expressions in their numbered order. The
+        figure is the sprite not named by a number (avg_4014_lunacu_1$1); an expression marked
+        isWholeBody replaces the whole figure, the others go where the figure shows its face."""
+        variants = []
+        for variant, (group, entries) in enumerate(groups, 1):
+            numbered = sorted(((int(re.match(r'^(\d+)\$', sprite.read().m_Name).group(1)), sprite, whole) for sprite, whole in entries if re.match(r'^\d+\$', sprite.read().m_Name)), key=lambda entry: entry[0])
+            bodies = [sprite for sprite, _ in entries if not re.match(r'^\d+\$', sprite.read().m_Name)]
+            body = sprite_canvas(bodies[0]) if bodies else sprite_canvas(max((sprite for sprite, _ in entries), key=lambda sprite: sprite_canvas(sprite).size[0]))
+            name = f'v{variant}-body.png'
+            save_png(body, out / name)
+            expressions = []
+            for number, sprite, whole in numbered:
+                image = f'v{variant}-{number}.png'
+                save_png(sprite_canvas(sprite), out / image)
+                expressions.append({'number': number, 'image': image, 'whole': whole})
+            position, size = group.get('facePos', {}), group.get('faceSize', {})
+            variants.append({'image': name, 'width': body.width, 'height': body.height, 'expressions': expressions,
+                             'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}})
+        return {'variants': variants}
 
     def write_model(self, out, parts, view=None):
         skeleton = skeleton_data(parts['skeleton'])
@@ -584,9 +621,7 @@ class Contents:
             base = len(pages)
             for index, page in enumerate(description['pages']):
                 picture = textures[index].picture()
-                straight = getattr(textures[index], 'straight', None)
-                if straight is None:
-                    straight = has_straight_alpha(picture)
+                straight = has_straight_alpha(picture)
                 name = f'page{base + index + 1}.png'
                 save_png(picture, out / name)
                 pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
@@ -671,15 +706,15 @@ def preview_is_atlas(root, atlas_files):
     return False
 
 
-def index(request):
-    contents = Contents(request)
+def index(request, contents=None):
+    contents = contents or Contents(request)
     result = {'success': True, 'items': contents.items, 'bundles': [relative for relative, _ in contents.bundles], 'atlasFiles': sorted(contents.atlas_files), 'warnings': contents.warnings}
-    if contents.root is not None and contents.root.is_dir() and contents.atlas_files:
+    if request.get('checkPreview') and contents.root is not None and contents.root.is_dir() and contents.atlas_files:
         result['previewIsAtlas'] = preview_is_atlas(contents.root, sorted(contents.atlas_files))
     return result
 
 
-def extract(request):
+def extract(request, contents=None):
     """Writes each requested item into output/<id>; a finished one is never rewritten."""
     output = Path(request['output']).resolve()
     if request.get('source'):
@@ -691,7 +726,7 @@ def extract(request):
     ids = request.get('items')
     if not isinstance(ids, list) or not ids or len(ids) > 64 or any(not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{16}', value) for value in ids):
         raise ValueError('Invalid preview selection')
-    contents = Contents(request)
+    contents = contents or Contents(request)
     output.mkdir(parents=True, exist_ok=True)
     results = {}
     for value in ids:
