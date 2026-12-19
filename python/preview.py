@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 
 import fsb5
 import spine
-from pc_layout import CHARACTER, current_bundles, game_roots, logical_path, read_bindings, relative_path, requested_bundles
+from pc_layout import CHARACTER, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
 
 MAX_LOOSE = 256 * 1024 * 1024
 MAX_TEXT = 2 * 1024 * 1024
@@ -57,6 +57,113 @@ def category(name):
     return 'other'
 
 
+def role(name):
+    """What a Spine model is in the game: the battle chibi facing front or back, the base chibi,
+    the dynamic illustration, its entrance or its small portrait; other models (enemies, summons)."""
+    name = key(name)
+    if name.startswith('dyn_entrance_') or (name.startswith(('dyn_', 'sp_dyn_', 'entry_dyn_')) and re.search(r'_start(?=_\d+$|$)', name)):
+        return 'entrance'
+    if name.startswith('dyn_portrait_'):
+        return 'portrait'
+    if name.startswith(('dyn_', 'sp_dyn_', 'entry_dyn_')):
+        return 'dynamic'
+    for prefix in ('build', 'front', 'back'):
+        if name.startswith(prefix + '_'):
+            return prefix
+    return 'other'
+
+
+def subject(name):
+    """The outfit a resource belongs to, as the game's skin keys name it (char_002_amiya,
+    char_003_kalts_boc#6): its name without the kind of picture or model and without an
+    entrance mark. # and @ stay as the game writes them."""
+    stem = re.sub(r'\.(?:png|skel|json|atlas)$', '', name, flags=re.I)
+    stem = re.sub(r'^(?:front_|back_|build_|(?:sp_|entry_)?dyn_(?:illust|portrait|entrance)_|illust_)', '', stem, flags=re.I)
+    return re.sub(r'_start(?=[#@]|$)', '', stem, flags=re.I)
+
+
+def camera_views(objects, trees, resolve):
+    """What the game's camera shows of each dynamic illustration, by its skeleton TextAsset.
+
+    The game renders the skeleton through a camera into a square texture (_maxSize, half its
+    height _cameraSize in world units) and shows that texture _adjustes[0].size wide, moved by
+    _adjustes[0].offset, on a 1920x1080 screen. The camera looks at the origin of the object that
+    holds the skeleton; the skeleton data's scale gives world units per skeleton unit. The result
+    is minX, minY, maxX, maxY in skeleton units, y up. Parts waiting outside it stay out."""
+    views = {}
+    for tree in trees.values():
+        if '_cameraSize' not in tree:
+            continue
+        component = trees.get((tree.get('_skeleton') or {}).get('m_PathID')) if (tree.get('_skeleton') or {}).get('m_FileID') == 0 else None
+        data = trees.get((component or {}).get('skeletonDataAsset', {}).get('m_PathID'))
+        skeleton = resolve((data or {}).get('skeletonJSON'), 'TextAsset')
+        holder = resolve((component or {}).get('m_GameObject'), 'GameObject')
+        size, scale = float(tree.get('_cameraSize') or 0), float((data or {}).get('scale') or 0)
+        if skeleton is None or holder is None or size <= 0 or scale <= 0:
+            continue
+        x = y = 0.0
+        for entry in holder.read_typetree().get('m_Component', []):
+            transform = resolve(entry.get('component'))
+            if transform is not None and transform.type.name in ('Transform', 'RectTransform'):
+                position = transform.read_typetree().get('m_LocalPosition', {})
+                x, y = float(position.get('x', 0)), float(position.get('y', 0))
+                break
+        maximum = tree.get('_maxSize') or {}
+        width, height = float(maximum.get('x') or 2048), float(maximum.get('y') or 2048)
+        adjust = (tree.get('_adjustes') or [{}])[0]
+        display = float((adjust.get('size') or {}).get('x') or width)
+        offset = adjust.get('offset') or {}
+        unit = size * 2 / scale / height
+        shown = display / width
+        half_width, half_height = min(1920 / shown, width) / 2, min(1080 / shown, height) / 2
+        px = min(max(-float(offset.get('x', 0)) / shown, -width / 2 + half_width), width / 2 - half_width)
+        py = min(max(-float(offset.get('y', 0)) / shown, -height / 2 + half_height), height / 2 - half_height)
+        center_x, center_y = -x / scale + px * unit, -y / scale + py * unit
+        views[skeleton.path_id] = [center_x - half_width * unit, center_y - half_height * unit, center_x + half_width * unit, center_y + half_height * unit]
+    return views
+
+
+def bundle_trees(objects):
+    trees = {}
+    for oid, obj in objects.items():
+        if obj.type.name == 'MonoBehaviour':
+            try:
+                trees[oid] = obj.read_typetree()
+            except Exception:
+                pass
+    return trees
+
+
+def resolver(objects):
+    def resolve(pointer, kind=None):
+        if not isinstance(pointer, dict) or pointer.get('m_FileID') != 0:
+            return None
+        obj = objects.get(pointer.get('m_PathID'))
+        return obj if obj is not None and (kind is None or obj.type.name == kind) else None
+    return resolve
+
+
+def game_character_bundles(roots, ids):
+    """The current game bundles of operators: their art, chibis and dynamic illustrations, their
+    voices in every language and their story portraits."""
+    found = {relative.casefold(): (relative, file) for relative, file in current_bundles(roots, ids)}
+    prefixes = tuple(value.casefold() for value in ids) + tuple('avg_' + value.casefold()[5:] + '_' for value in ids)
+    for root in roots:
+        for directory in ['avg/characters'] + ['audio/sound_beta_2/' + entry.name for entry in (os.scandir(root / 'audio/sound_beta_2') if (root / 'audio/sound_beta_2').is_dir() else []) if entry.name.startswith('voice')]:
+            folder = checked_file(root, directory)
+            if not folder.is_dir():
+                continue
+            for file in folder.glob('*.ab'):
+                stem = logical_stem(file).casefold()
+                if not any(stem == prefix or stem.startswith(prefix if prefix.endswith('_') else prefix + '_') for prefix in prefixes):
+                    continue
+                relative = file.relative_to(root).as_posix()
+                # Voice packs are optional downloads the hot update list does not name as they lie.
+                if directory.startswith('audio/') or _listed(root, relative):
+                    found.setdefault(logical_path(relative).casefold(), (logical_path(relative), file))
+    return [found[name] for name in sorted(found)]
+
+
 class Resource:
     """A file of the Mod, or an object of a bundle, under the name the game knows it by."""
 
@@ -93,6 +200,17 @@ class Resource:
         return picture
 
 
+def has_straight_alpha(picture):
+    """Whether a page without a material keeps colour in its transparent texels (straight alpha);
+    premultiplied pages are black there."""
+    from PIL import ImageChops
+    r, g, b, a = picture.split()
+    transparent = a.point(lambda value: 255 if value == 0 else 0)
+    coloured = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda value: 255 if value else 0)
+    count = ImageChops.multiply(transparent, coloured).histogram()[255]
+    return count > transparent.histogram()[255] // 100
+
+
 def save_png(picture, file):
     picture.save(file, format='PNG', compress_level=1)
 
@@ -120,11 +238,30 @@ def pair_alpha(resources):
 
 class Contents:
     def __init__(self, request):
-        self.root = Path(request['source']).resolve(strict=True)
         self.roots = game_roots(request.get('gamePath'))
         self.items = []
         self.makers = {}
         self.warnings = []
+        self.views = {}
+        self.atlas_files = set()
+        self.titles = None
+        self.bundles = []
+        characters = request.get('gameCharacters')
+        if characters is not None:
+            # An operator's own resources in the game, read only.
+            if not isinstance(characters, list) or not characters or len(characters) > 8 or any(not isinstance(value, str) or not CHARACTER.fullmatch(value) for value in characters) or not self.roots:
+                raise ValueError('Invalid game character selection')
+            self.root = None
+            self.read_bundles(game_character_bundles(self.roots, characters))
+            self.finish()
+            return
+        self.root = Path(request['source']).resolve(strict=True)
+        if self.root.is_file():
+            if self.root.suffix.lower() not in ('.ab', '.bundle', '.unity3d'):
+                raise ValueError('Not an asset bundle')
+            self.read_bundles([(self.root.name, self.root)])
+            self.finish()
+            return
         from worker import safe_name, source_files
         inputs = source_files(self.root)
         known = set(inputs)
@@ -138,22 +275,48 @@ class Contents:
             if file in known:
                 bindings.setdefault(file, {'bundle': relative_path(item['bundle']), 'target': safe_name(item['target'])})
         loose = []
-        self.bundles = []
+        bundles = []
         for file in inputs:
             relative = file.relative_to(self.root).as_posix()
             if file.suffix.lower() in ('.ab', '.bundle', '.unity3d'):
-                self.bundles.append((relative, file))
+                bundles.append((relative, file))
                 continue
             binding = bindings.get(file, {})
             loose.append(Resource(binding.get('target', file.name), relative, file=file, bundle=binding.get('bundle')))
-        if len(self.bundles) > 100:
-            raise ValueError('Too many bundles in one Mod')
         self.add_loose(loose)
-        for relative, file in self.bundles:
+        self.read_bundles(bundles)
+        self.finish()
+
+    def read_bundles(self, bundles):
+        if len(bundles) > 100:
+            raise ValueError('Too many bundles in one Mod')
+        self.bundles = bundles
+        for relative, file in bundles:
             try:
                 self.add_bundle(relative, file)
             except Exception as error:
                 self.warnings.append({'code': 'bundleUnreadable', 'file': relative, 'detail': str(error)[:240]})
+
+    def finish(self):
+        """Low-resolution copies (illust_..#12b, .._2b) of a picture the list already shows are left out."""
+        stems = {key(re.sub(r'\.png$', '', item['name'], flags=re.I)) for item in self.items if item['kind'] == 'image'}
+        def copy(item):
+            stem = key(re.sub(r'\.png$', '', item['name'], flags=re.I))
+            return item['kind'] == 'image' and item.get('type') != 'Texture2D' and stem.endswith('b') and stem[:-1] in stems
+        dropped = {item['id'] for item in self.items if copy(item)}
+        self.items = [item for item in self.items if item['id'] not in dropped]
+        for value in dropped:
+            del self.makers[value]
+
+    def voice_title(self, bundle, clip):
+        if self.titles is None:
+            import gamedata
+            try:
+                self.titles = gamedata.voice_titles(self.roots) if self.roots else {}
+            except Exception as error:
+                self.warnings.append({'code': 'voiceTitles', 'detail': str(error)[:240]})
+                self.titles = {}
+        return self.titles.get((PurePosixPath(logical_path(bundle)).stem + '/' + clip).casefold())
 
     def add(self, item, maker):
         if item['id'] in self.makers:
@@ -183,11 +346,16 @@ class Contents:
             label = skeletons[name].name if name in skeletons else atlases[model_atlases[0]].name
             parts = {'skeleton': skeletons.get(name), 'atlases': [(atlases[atlas], [pictures[page] for page in pages[atlas]]) for atlas in model_atlases]}
             used.update(page for names in pages.values() for page in names)
+            for names in pages.values():
+                for page in names:
+                    self.atlas_files.update(resource.source for resource in (pictures[page], pictures[page].alpha) if resource is not None)
             bundle = next((resource.bundle for resource in [parts['skeleton'], *(atlas for atlas, _ in parts['atlases'])] if resource is not None and resource.bundle), None)
             self.add_model(PurePosixPath(label).stem, parts, bundle, 'loose:' + name)
         for name, resource in sorted(pictures.items()):
             if name in used:
                 continue
+            if '__texture_' in name:
+                self.atlas_files.add(resource.source)
             self.add_picture(resource)
         for resource in alphas.values():
             self.add_picture(resource)
@@ -199,16 +367,38 @@ class Contents:
                 self.add({'id': item_id('text', resource.source), 'kind': 'text', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}, lambda out, resource=resource: self.write_text(out, resource.data()))
 
     def add_picture(self, resource, kind='image'):
-        self.add({'id': item_id(kind, resource.source, resource.name), 'kind': kind, 'name': resource.name, 'category': category(resource.name), 'source': resource.source, 'origin': resource.origin, 'alpha': resource.alpha is not None},
+        self.add({'id': item_id(kind, resource.source, resource.name), 'kind': kind, 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': resource.source, 'origin': resource.origin, 'alpha': resource.alpha is not None},
                  lambda out: self.write_picture(out, resource))
 
-    def add_model(self, label, parts, bundle, identity):
-        """A Spine model; parts the Mod leaves out come from the game bundle it replaces."""
+    def add_model(self, label, parts, bundle, identity, view=None):
+        """A Spine model; parts the Mod leaves out come from the game bundle it replaces, so
+        without the game such a model is not listed."""
         missing = parts['skeleton'] is None or not parts['atlases'] or any(not pages for _, pages in parts['atlases'])
-        item = {'id': item_id('spine', identity), 'kind': 'spine', 'name': label, 'category': category(label), 'source': (parts['skeleton'] or parts['atlases'][0][0]).source, 'origin': 'mod'}
+        if missing and not self.roots:
+            return
+        item = {'id': item_id('spine', identity), 'kind': 'spine', 'name': label, 'category': category(label), 'role': role(label), 'subject': subject(label), 'source': (parts['skeleton'] or parts['atlases'][0][0]).source, 'origin': 'mod' if self.root else 'game'}
         if missing:
             item['borrowed'] = True
-        self.add(item, lambda out: self.write_model(out, self.complete(label, parts, bundle) if missing else parts))
+        def make(out):
+            complete = self.complete(label, parts, bundle) if missing else parts
+            framing = view
+            # A loose dynamic illustration is framed like the game bundle it replaces.
+            if framing is None and item['role'] == 'dynamic' and bundle and self.roots:
+                framing = self.game_view(label, bundle)
+            return self.write_model(out, complete, framing)
+        self.add(item, make)
+
+    def game_view(self, label, bundle):
+        import UnityPy
+        for _, file in requested_bundles(self.roots, [bundle]):
+            env = UnityPy.load(file.read_bytes())
+            for asset in env.assets:
+                objects = asset.objects
+                views = camera_views(objects, bundle_trees(objects), resolver(objects))
+                for oid, view in views.items():
+                    if key(re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', objects[oid].read().m_Name, flags=re.I)) == key(label):
+                        return view
+        return None
 
     def complete(self, label, parts, bundle):
         records = self.game_resources(label, bundle)
@@ -254,19 +444,9 @@ class Contents:
         env = UnityPy.load(file.read_bytes())
         for asset in env.assets:
             objects = asset.objects
-            trees = {}
-            for oid, obj in objects.items():
-                if obj.type.name == 'MonoBehaviour':
-                    try:
-                        trees[oid] = obj.read_typetree()
-                    except Exception:
-                        pass
-
-            def resolve(pointer, kind=None):
-                if not isinstance(pointer, dict) or pointer.get('m_FileID') != 0:
-                    return None
-                obj = objects.get(pointer.get('m_PathID'))
-                return obj if obj is not None and (kind is None or obj.type.name == kind) else None
+            trees = bundle_trees(objects)
+            resolve = resolver(objects)
+            views = camera_views(objects, trees, resolve)
 
             used = set()
             for oid, tree in trees.items():
@@ -288,7 +468,12 @@ class Contents:
                             continue
                         alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
                         used.update(item.path_id for item in (main, alpha) if item is not None)
-                        pages.append(Resource(main.read().m_Name, relative, obj=main, alpha=Resource('', relative, obj=alpha) if alpha else None))
+                        page = Resource(main.read().m_Name, relative, obj=main, alpha=Resource('', relative, obj=alpha) if alpha else None)
+                        # The game's Spine shaders take premultiplied colour, unless the material asks for
+                        # straight input or bleeds colour into the transparent texels (_USEBLEED_ON).
+                        properties = material.read_typetree()
+                        page.straight = dict(properties.get('m_SavedProperties', {}).get('m_Floats', [])).get('_StraightAlphaInput') == 1 or '_USEBLEED_ON' in (properties.get('m_ValidKeywords') or [])
+                        pages.append(page)
                     atlases.append((Resource(atlas.read().m_Name, relative, obj=atlas), pages))
                 if not atlases or any(not pages for _, pages in atlases):
                     self.warnings.append({'code': 'incompleteModel', 'file': relative, 'asset': skeleton.read().m_Name})
@@ -298,7 +483,7 @@ class Contents:
                 direction = owner.read().m_Name if owner is not None and owner.read().m_Name.lower() in ('front', 'back') else ''
                 label = (direction.lower() + '_' if direction else '') + name
                 used.update((skeleton.path_id, *(atlas.obj.path_id for atlas, _ in atlases)))
-                self.add_model(label, {'skeleton': Resource(skeleton.read().m_Name, relative, obj=skeleton), 'atlases': atlases}, None, f'bundle:{relative}:{oid}')
+                self.add_model(label, {'skeleton': Resource(skeleton.read().m_Name, relative, obj=skeleton), 'atlases': atlases}, None, f'bundle:{relative}:{oid}', views.get(skeleton.path_id))
             # Pictures whose alpha is a texture of its own, paired by their materials or names.
             alphas = {}
             for obj in objects.values():
@@ -313,12 +498,14 @@ class Contents:
                 bare = ALPHA.sub('', name)
                 if bare != name and bare in named:
                     alphas.setdefault(named[bare].path_id, obj)
+            merged = set()
             for main_id, alpha in alphas.items():
                 if main_id in used:
                     continue
+                merged.add(main_id)
                 main = objects[main_id]
                 resource = Resource(main.read().m_Name + '.png', relative, obj=main, alpha=Resource('', relative, obj=alpha))
-                self.add({'id': item_id('picture', relative, main_id), 'kind': 'image', 'name': resource.name, 'category': category(resource.name), 'source': relative, 'origin': 'mod', 'alpha': True},
+                self.add({'id': item_id('picture', relative, main_id), 'kind': 'image', 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': relative, 'origin': 'mod' if self.root else 'game', 'alpha': True},
                          lambda out, resource=resource: self.write_picture(out, resource))
             for oid, tree in trees.items():
                 for group_index, group in enumerate(tree.get('spriteGroups', []) or []):
@@ -326,17 +513,27 @@ class Contents:
                     sprites = [sprite for sprite in sprites if sprite is not None]
                     if len(sprites) < 2:
                         continue
+                    used.update(sprite.path_id for sprite in sprites)
                     name = next((sprite.read().m_Name for sprite in sprites if not re.match(r'^\d+\$', sprite.read().m_Name)), sprites[0].read().m_Name)
-                    self.add({'id': item_id('portrait', relative, oid, group_index), 'kind': 'portrait', 'name': name, 'category': 'storyPortrait', 'source': relative, 'origin': 'mod', 'faces': len(sprites) - 1},
+                    self.add({'id': item_id('portrait', relative, oid, group_index), 'kind': 'portrait', 'name': name, 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'faces': len(sprites) - 1},
                              lambda out, group=group, sprites=sprites: self.write_portrait(out, group, sprites))
             for oid, obj in sorted(objects.items(), key=lambda entry: (entry[1].type.name, entry[0])):
                 kind = obj.type.name
-                if kind not in ('Texture2D', 'Sprite', 'TextAsset', 'AudioClip'):
+                # The pages a skeleton uses are part of it, not pictures of their own.
+                if kind not in ('Texture2D', 'Sprite', 'TextAsset', 'AudioClip') or (kind in ('Texture2D', 'Sprite') and oid in used):
+                    continue
+                # A sprite of a picture listed with its alpha merged is that picture again.
+                if kind == 'Sprite' and (obj.read_typetree().get('m_RD', {}).get('texture') or {}).get('m_PathID') in merged:
                     continue
                 name = obj.read().m_Name
-                entry = {'id': item_id('object', relative, oid), 'kind': {'Texture2D': 'image', 'Sprite': 'image', 'TextAsset': 'text', 'AudioClip': 'audio'}[kind], 'name': name, 'type': kind, 'source': relative, 'origin': 'mod', 'bundleObject': True}
+                entry = {'id': item_id('object', relative, oid), 'kind': {'Texture2D': 'image', 'Sprite': 'image', 'TextAsset': 'text', 'AudioClip': 'audio'}[kind], 'name': name, 'type': kind, 'source': relative, 'origin': 'mod' if self.root else 'game', 'bundleObject': True}
+                if kind == 'AudioClip':
+                    title = self.voice_title(relative, name)
+                    if title:
+                        entry['title'] = title
                 if kind in ('Texture2D', 'Sprite'):
                     entry['category'] = category(name + '.png')
+                    entry['subject'] = subject(name)
                     self.add(entry, lambda out, obj=obj: self.write_object_picture(out, obj))
                 elif kind == 'TextAsset':
                     self.add(entry, lambda out, obj=obj: self.write_text(out, Resource('', relative, obj=obj).data()))
@@ -377,7 +574,7 @@ class Contents:
         return {'image': 'body.png', 'width': body.width, 'height': body.height, 'faces': faces,
                 'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}}
 
-    def write_model(self, out, parts):
+    def write_model(self, out, parts, view=None):
         skeleton = skeleton_data(parts['skeleton'])
         pages, regions = [], []
         for atlas, textures in parts['atlases']:
@@ -387,14 +584,17 @@ class Contents:
             base = len(pages)
             for index, page in enumerate(description['pages']):
                 picture = textures[index].picture()
+                straight = getattr(textures[index], 'straight', None)
+                if straight is None:
+                    straight = has_straight_alpha(picture)
                 name = f'page{base + index + 1}.png'
                 save_png(picture, out / name)
-                pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin})
+                pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
             for region in description['regions']:
                 regions.append({**region, 'page': region['page'] + base})
         sources = {'skeleton': parts['skeleton'].origin, 'atlas': parts['atlases'][0][0].origin}
-        (out / 'model.json').write_text(json.dumps({'skeleton': skeleton, 'atlas': {'pages': pages, 'regions': regions}, 'origins': sources}, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
-        return {'model': 'model.json', 'pages': [page['image'] for page in pages], 'origins': {**sources, 'pages': sorted({page['origin'] for page in pages})}}
+        (out / 'model.json').write_text(json.dumps({'skeleton': skeleton, 'atlas': {'pages': pages, 'regions': regions}, 'origins': sources, **({'view': view} if view else {})}, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+        return {'model': 'model.json', 'pages': [page['image'] for page in pages], 'origins': {**sources, 'pages': sorted({page['origin'] for page in pages})}, **({'view': view} if view else {})}
 
     def write_audio(self, out, data, suffix):
         name = 'audio' + suffix
@@ -447,17 +647,45 @@ def sprite_canvas(sprite):
     return canvas
 
 
+def looks_alike(first, second):
+    """Whether two pictures show the same thing, whatever their size or encoding."""
+    from PIL import Image, ImageChops, ImageStat
+    pictures = []
+    for file in (first, second):
+        with Image.open(file) as image:
+            pictures.append(image.convert('RGBA').resize((32, 32), Image.Resampling.BOX))
+    return max(ImageStat.Stat(ImageChops.difference(*pictures)).mean) < 8
+
+
+def preview_is_atlas(root, atlas_files):
+    """Whether the picture at the Mod's root (preview.png) is one of its atlas pages or effect textures,
+    resized or re-encoded: imports used to take one as the card picture."""
+    previews = [entry.path for entry in os.scandir(root) if entry.is_file(follow_symlinks=False) and re.fullmatch(r'preview\.(?:png|jpe?g|webp)', entry.name, re.I)]
+    for preview in previews[:1]:
+        for relative in atlas_files:
+            try:
+                if looks_alike(preview, root / relative):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def index(request):
     contents = Contents(request)
-    return {'success': True, 'items': contents.items, 'bundles': [relative for relative, _ in contents.bundles], 'warnings': contents.warnings}
+    result = {'success': True, 'items': contents.items, 'bundles': [relative for relative, _ in contents.bundles], 'atlasFiles': sorted(contents.atlas_files), 'warnings': contents.warnings}
+    if contents.root is not None and contents.root.is_dir() and contents.atlas_files:
+        result['previewIsAtlas'] = preview_is_atlas(contents.root, sorted(contents.atlas_files))
+    return result
 
 
 def extract(request):
     """Writes each requested item into output/<id>; a finished one is never rewritten."""
     output = Path(request['output']).resolve()
-    root = Path(request['source']).resolve(strict=True)
-    if output.is_relative_to(root) or root.is_relative_to(output):
-        raise ValueError('Output must be outside the Mod')
+    if request.get('source'):
+        root = Path(request['source']).resolve(strict=True)
+        if output.is_relative_to(root) or root.is_relative_to(output):
+            raise ValueError('Output must be outside the Mod')
     if request.get('gamePath') and output.is_relative_to(Path(request['gamePath']).resolve().parent):
         raise ValueError('Game directory is read-only')
     ids = request.get('items')

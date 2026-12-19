@@ -83,6 +83,8 @@ class LooseMod(unittest.TestCase):
         Image.new('RGBA', (4, 4), (255, 0, 0, 255)).save(files / 'dyn_illust_char_001_demo.png')
         Image.new('RGB', (2, 2), (128, 0, 0)).save(files / 'dyn_illust_char_001_demo[alpha].png')
         Image.new('RGBA', (3, 3), (0, 0, 255, 255)).save(files / 'illust_char_001_demo.png')
+        Image.new('RGBA', (2, 2), (0, 0, 255, 255)).save(files / 'illust_char_001_demob.png')
+        Image.new('RGBA', (2, 2), (0, 255, 0, 255)).save(files / 'char_001_demo__texture_glow.png')
         (files / 'voice.wav').write_bytes(b'RIFF\x00\x00\x00\x00WAVE')
         (files / 'build_char_001_demo.skel').write_bytes(skeleton())
         (self.root / 'preview.png').write_bytes(b'not part of the Mod')
@@ -93,12 +95,20 @@ class LooseMod(unittest.TestCase):
     def test_models_pictures_and_audio_are_listed_and_written(self):
         index = preview.index({'source': str(self.root)})
         kinds = {item['name']: (item['kind'], item.get('category')) for item in index['items']}
-        self.assertEqual(kinds, {'dyn_illust_char_001_demo': ('spine', 'dynamic'), 'build_char_001_demo': ('spine', 'chibi'), 'illust_char_001_demo.png': ('image', 'illustration'), 'voice.wav': ('audio', None)})
+        # The base chibi has no atlas here and there is no game to take it from: it is not listed.
+        # The low-resolution copy of the illustration is left out.
+        self.assertEqual(kinds, {'dyn_illust_char_001_demo': ('spine', 'dynamic'), 'illust_char_001_demo.png': ('image', 'illustration'), 'char_001_demo__texture_glow.png': ('image', 'effect'), 'voice.wav': ('audio', None)})
         model = next(item for item in index['items'] if item['name'] == 'dyn_illust_char_001_demo')
+        self.assertEqual((model['role'], model['subject']), ('dynamic', 'char_001_demo'))
         self.assertNotIn('borrowed', model)
-        partial = next(item for item in index['items'] if item['name'] == 'build_char_001_demo')
-        self.assertTrue(partial['borrowed'])
-        ids = [model['id'], partial['id']] + [item['id'] for item in index['items'] if item['kind'] == 'audio']
+        # Files a generated card picture may replace: atlas pages and effect textures.
+        self.assertEqual(index['atlasFiles'], ['resources/char_001_demo__texture_glow.png', 'resources/dyn_illust_char_001_demo.png', 'resources/dyn_illust_char_001_demo[alpha].png'])
+        # preview.png here is not a picture; a page saved smaller counts as the page it shows.
+        self.assertFalse(index['previewIsAtlas'])
+        from PIL import Image
+        Image.open(self.root / 'resources' / 'char_001_demo__texture_glow.png').resize((8, 8)).save(self.root / 'preview.png')
+        self.assertTrue(preview.index({'source': str(self.root)})['previewIsAtlas'])
+        ids = [model['id']] + [item['id'] for item in index['items'] if item['kind'] == 'audio']
         results = preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ids})['results']
         written = self.output / model['id']
         description = json.loads((written / 'model.json').read_text(encoding='utf-8'))
@@ -108,8 +118,7 @@ class LooseMod(unittest.TestCase):
         with Image.open(written / 'page1.png') as page:
             # The separate alpha texture is scaled to the page and taken from its red channel.
             self.assertEqual(page.getpixel((0, 0)), (255, 0, 0, 128))
-        self.assertIn('game path', results[partial['id']]['error'])
-        self.assertEqual(results[ids[2]], {'audio': 'audio.wav', 'type': 'audio/wav'})
+        self.assertEqual(results[ids[1]], {'audio': 'audio.wav', 'type': 'audio/wav'})
         # A finished item is read back, not written again.
         (written / 'page1.png').unlink()
         self.assertEqual(preview.extract({'source': str(self.root), 'output': str(self.output), 'items': [model['id']]})['results'][model['id']]['model'], 'model.json')
@@ -121,6 +130,88 @@ class LooseMod(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'outside the Mod'):
             preview.extract({'source': str(self.root), 'output': str(self.root / 'out'), 'items': ['0' * 16]})
         self.assertEqual(preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ['0' * 16]})['results']['0' * 16], {'error': 'missing'})
+
+
+class Names(unittest.TestCase):
+    def test_models_are_named_by_role_and_outfit(self):
+        cases = {'dyn_illust_char_2023_ling_nian#12': ('dynamic', 'char_2023_ling_nian#12'), 'dyn_illust_char_2023_ling_nian_Start#12': ('entrance', 'char_2023_ling_nian#12'),
+                 'dyn_illust_char_113_cqbw_epoque#7_Start': ('entrance', 'char_113_cqbw_epoque#7'), 'dyn_portrait_char_002_amiya': ('portrait', 'char_002_amiya'),
+                 'front_char_003_kalts_boc#6': ('front', 'char_003_kalts_boc#6'), 'build_char_002_amiya': ('build', 'char_002_amiya'), 'enemy_1007_slime': ('other', 'enemy_1007_slime')}
+        self.assertEqual({name: (preview.role(name), preview.subject(name)) for name in cases}, cases)
+
+
+class Objects:
+    """Just enough of UnityPy's objects for the camera of a dynamic illustration."""
+    class Obj:
+        def __init__(self, path_id, kind, tree=None, name=''):
+            self.path_id, self.type, self.tree, self.name = path_id, type('T', (), {'name': kind}), tree or {}, name
+        def read_typetree(self):
+            return self.tree
+        def read(self):
+            return type('D', (), {'m_Name': self.name})
+
+
+class Camera(unittest.TestCase):
+    def test_the_game_camera_frames_the_illustration(self):
+        pointer = lambda value: {'m_FileID': 0, 'm_PathID': value}
+        objects = {1: Objects.Obj(1, 'TextAsset', name='dyn_illust_char_001_demo.skel'), 2: Objects.Obj(2, 'MonoBehaviour', {'skeletonJSON': pointer(1), 'scale': 0.01}),
+                   3: Objects.Obj(3, 'MonoBehaviour', {'skeletonDataAsset': pointer(2), 'm_GameObject': pointer(4)}), 4: Objects.Obj(4, 'GameObject', {'m_Component': [{'component': pointer(5)}]}),
+                   5: Objects.Obj(5, 'Transform', {'m_LocalPosition': {'x': 1.0, 'y': -2.0}}),
+                   6: Objects.Obj(6, 'MonoBehaviour', {'_cameraSize': 10.24, '_skeleton': pointer(3), '_maxSize': {'x': 2048, 'y': 2048}, '_adjustes': [{'size': {'x': 2048}, 'offset': {'x': 0, 'y': 0}}]})}
+        trees = {oid: obj.tree for oid, obj in objects.items() if obj.type.name == 'MonoBehaviour'}
+        # 2048 texture pixels show 20.48 world units = 2048 skeleton units; the screen shows 1920x1080 of them,
+        # around the holder's origin seen from the skeleton (-100, 200).
+        self.assertEqual([round(value, 3) for value in preview.camera_views(objects, trees, preview.resolver(objects))[1]], [-1060.0, -340.0, 860.0, 740.0])
+
+
+def flatbuffer_words(entries):
+    """A CharWordTable with (key, word key, voice id, title) entries, laid out front to back."""
+    out = bytearray(4)
+    def align():
+        out.extend(bytes(-len(out) % 4))
+    def string(value):
+        align()
+        position = len(out)
+        data = value.encode('utf-8')
+        out.extend(struct.pack('<I', len(data)) + data + b'\x00')
+        return position
+    def table(fields, size):
+        align()
+        vtable = len(out)
+        out.extend(struct.pack('<HH', 4 + 2 * len(fields), 4 + 4 * size) + b''.join(struct.pack('<H', value) for value in fields))
+        align()
+        position = len(out)
+        out.extend(struct.pack('<i', position - vtable) + bytes(4 * size))
+        return position
+    def point(at, target):
+        struct.pack_into('<I', out, at, target - at)
+    root = table([4], 1)
+    align()
+    vector = len(out)
+    out.extend(struct.pack('<I', len(entries)) + bytes(4 * len(entries)))
+    point(root + 4, vector)
+    for index, (key, word_key, voice_id, title) in enumerate(entries):
+        entry = table([4, 8], 2)
+        point(vector + 4 + 4 * index, entry)
+        point(entry + 4, string(key))
+        word = table([0, 4, 0, 8, 0, 12], 3)
+        point(entry + 8, word)
+        point(word + 4, string(word_key))
+        point(word + 8, string(voice_id))
+        point(word + 12, string(title))
+    struct.pack_into('<I', out, 0, root)
+    return bytes(128) + bytes(out)
+
+
+class VoiceTitles(unittest.TestCase):
+    def test_titles_are_read_from_the_word_table(self):
+        import gamedata
+        data = flatbuffer_words([('char_002_amiya_CN_001', 'char_002_amiya', 'CN_001', '任命助理'), ('char_003_kalts_boc#6_CN_002', 'char_003_kalts_boc#6', 'CN_002', '交谈1')])
+        fb = gamedata.FlatBuffer(data[128:])
+        root = fb.u32(0)
+        words = [fb.table(entry, 1) for entry in fb.vector(root, gamedata.CHAR_WORDS)]
+        self.assertEqual([(fb.string(word, gamedata.WORD_KEY), fb.string(word, gamedata.VOICE_ID), fb.string(word, gamedata.VOICE_TITLE)) for word in words],
+                         [('char_002_amiya', 'CN_001', '任命助理'), ('char_003_kalts_boc#6', 'CN_002', '交谈1')])
 
 
 if __name__ == '__main__':
