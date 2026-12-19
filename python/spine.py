@@ -476,7 +476,8 @@ def read_atlas(text):
                 page['width'], page['height'] = _numbers(value, 2)
             continue
         if key == 'rotate':
-            region['rotate'] = 90 if value == 'true' else 0 if value == 'false' else float(value)
+            # true is a quarter turn; a number of degrees is kept to a multiple of 90 in 0..270 (-90 is 270).
+            region['rotate'] = 90 if value == 'true' else 0 if value == 'false' else int(round(float(value) / 90)) % 4 * 90
         elif key == 'xy':
             region['x'], region['y'] = _numbers(value, 2)
         elif key == 'size':

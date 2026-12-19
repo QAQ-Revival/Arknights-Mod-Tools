@@ -546,18 +546,28 @@ def serve():
         try:
             message = json.loads(line.decode("utf-8"))
             request = message["request"]
-            if request.get("action") not in ("preview-index", "preview-extract"):
+            if request.get("action") not in ("preview-index", "preview-extract", "preview-warm"):
                 raise ValueError("Only previews are served")
             with contextlib.redirect_stdout(sys.stderr):
-                key = request.get("cacheKey")
-                contents = listings.pop(key, None) if key else None
-                if contents is None:
-                    contents = preview.Contents(request)
-                if key:
-                    listings[key] = contents
-                    while len(listings) > 3:
-                        listings.pop(next(iter(listings)))
-                result = preview.index(request, contents) if request["action"] == "preview-index" else preview.extract(request, contents)
+                if request["action"] == "preview-warm":
+                    # Reads what every listing of the game needs once: its manifest and operator forms.
+                    import gamedata
+                    from pc_layout import bundle_assets, game_roots
+                    roots = game_roots(request.get("gamePath"))
+                    if roots:
+                        bundle_assets(roots)
+                        gamedata.operator_forms(roots)
+                    result = {"success": True}
+                else:
+                    key = request.get("cacheKey")
+                    contents = listings.pop(key, None) if key else None
+                    if contents is None:
+                        contents = preview.Contents(request)
+                    if key:
+                        listings[key] = contents
+                        while len(listings) > 3:
+                            listings.pop(next(iter(listings)))
+                    result = preview.index(request, contents) if request["action"] == "preview-index" else preview.extract(request, contents)
         except Exception as error:
             result = {"success": False, "error": str(error)[:1000]}
         sys.stdout.buffer.write(json.dumps({"id": message.get("id"), "result": result}, ensure_ascii=False).encode("utf-8") + b"\n")

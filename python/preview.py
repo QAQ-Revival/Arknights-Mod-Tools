@@ -200,6 +200,16 @@ class Resource:
         return picture
 
 
+def wav_length(resource):
+    """A loose WAV file's length from its header, without reading the samples."""
+    import io, wave
+    try:
+        with wave.open(io.BytesIO(resource.data())) as clip:
+            return round(clip.getnframes() / float(clip.getframerate() or 1), 3)
+    except Exception:
+        return None
+
+
 def has_straight_alpha(picture):
     """Whether a page keeps colour in its transparent texels (straight alpha) or is premultiplied.
     The materials do not tell: most say premultiplied, yet the game's base chibis, dynamic
@@ -316,9 +326,15 @@ class Contents:
                 self.warnings.append({'code': 'operatorForms', 'detail': str(error)[:240]})
                 professions = {}
             for item in self.items:
-                owner = CHARACTER.search(item.get('subject') or PurePosixPath(item['source']).name)
-                if owner and owner.group(0).lower() in professions:
-                    item['form'] = professions[owner.group(0).lower()]
+                named = item.get('subject') or PurePosixPath(item['source']).name
+                owner = CHARACTER.search(named)
+                owner = owner.group(0).lower() if owner else None
+                # Story portraits name their operator without the char_ (avg_1037_amiya3_1).
+                story = re.search(r'avg_(\d+_[a-z0-9]+?)_\d', named + '_0', re.I) if not owner else None
+                if story:
+                    owner = 'char_' + story.group(1).lower()
+                if owner in professions:
+                    item['form'] = professions[owner]
         for item in self.items:
             # Story portrait bundles name their pictures char_002_amiya_1 too; they are not elite art.
             if item['source'].startswith(('avg/', 'game:avg/')):
@@ -393,7 +409,10 @@ class Contents:
         for resource in others:
             suffix = PurePosixPath(resource.name).suffix.lower()
             if suffix in AUDIO_EXTS:
-                self.add({'id': item_id('audio', resource.source), 'kind': 'audio', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}, lambda out, resource=resource, suffix=suffix: self.write_audio(out, resource.data(), suffix))
+                entry = {'id': item_id('audio', resource.source), 'kind': 'audio', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}
+                if suffix == '.wav':
+                    entry['length'] = wav_length(resource)
+                self.add(entry, lambda out, resource=resource, suffix=suffix: self.write_audio(out, resource.data(), suffix))
             elif suffix in TEXT_EXTS:
                 self.add({'id': item_id('text', resource.source), 'kind': 'text', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}, lambda out, resource=resource: self.write_text(out, resource.data()))
 

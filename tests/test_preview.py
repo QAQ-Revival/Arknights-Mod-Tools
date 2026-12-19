@@ -66,6 +66,9 @@ class SpineFiles(unittest.TestCase):
         self.assertEqual([page['name'] for page in atlas['pages']], ['page1.png', 'page2.png'])
         self.assertEqual(atlas['regions'][0], {'name': 'a', 'page': 0, 'rotate': 90, 'index': -1, 'x': 2, 'y': 4, 'width': 10, 'height': 20, 'originalWidth': 12, 'originalHeight': 24, 'offsetX': 1, 'offsetY': 2})
         self.assertEqual((atlas['regions'][1]['page'], atlas['regions'][1]['rotate'], atlas['regions'][1]['originalWidth']), (1, 180, 4))
+        # Turns are kept to 0, 90, 180 or 270 degrees.
+        turns = [spine.read_atlas(f'\np.png\nsize: 4,4\nr\n  rotate: {value}\n  xy: 0, 0\n  size: 1, 1\n')['regions'][0]['rotate'] for value in ('false', '-90', '360', '450', '270')]
+        self.assertEqual(turns, [0, 270, 0, 90, 270])
 
 
 class LooseMod(unittest.TestCase):
