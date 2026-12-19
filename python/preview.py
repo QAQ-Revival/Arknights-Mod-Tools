@@ -27,6 +27,7 @@ TEXT_EXTS = {'.txt', '.json', '.ini'}
 ALPHA = re.compile(r'(?:\[alph[ae]\]|_alpha)$', re.I)
 PAGE = re.compile(r'__page(\d+)$', re.I)
 ATLAS = re.compile(r'__atlas(\d+)$', re.I)
+EXPRESSION = re.compile(r'^(\d+)(?:\$\d+)?$')
 
 
 def item_id(*parts):
@@ -35,6 +36,50 @@ def item_id(*parts):
 
 def key(name):
     return name.casefold().replace('#', '_').replace('@', '_')
+
+
+def story_category(bundle, name):
+    """The same logical bundle may contain CGs and backgrounds. A converted picture
+    carries the texture name after __texture_, even when the file itself was renamed."""
+    location = (bundle or '').casefold().removeprefix('game:')
+    stem = name.casefold().split('__texture_')[-1]
+    if location.startswith('avg/characters/'):
+        return 'storyPortrait'
+    if location.startswith(('avg/bg/', 'avg/backgrounds/')):
+        return 'background'
+    if location.startswith(('avg/images/', 'avg/imgs/')):
+        return 'background' if stem.startswith(('bg_', 'background_')) else 'cg'
+    if stem.startswith(('bg_', 'background_')):
+        return 'background'
+    if re.match(r'^(?:cg_|avg_\d+_\d+|avg_img_|[a-z]*\d+_i\d+)', stem):
+        return 'cg'
+    if re.match(r'^avg_(?:npc_|(?:char_)?\d+_[a-z])', stem):
+        return 'storyPortrait'
+    return None
+
+
+def card_items(items):
+    """AMR's cover order, using item ids so the normal extractor does all decoding.
+    A texture used to assemble a figure, a face or a model is never a cover."""
+    def rank(item):
+        if item['kind'] == 'spine':
+            return {'dynamic': 0, 'front': 4, 'build': 5, 'other': 6, 'back': 7}.get(item['role'])
+        if item['kind'] == 'portrait':
+            return 2
+        if item['kind'] != 'image':
+            return None
+        stem = PurePosixPath(item['name']).stem.casefold().split('__texture_')[-1]
+        if ALPHA.search(stem) or PAGE.search(stem) or stem == 'alpha' or EXPRESSION.fullmatch(stem):
+            return None
+        if item.get('type') == 'Texture2D':
+            return 9
+        return {'illustration': 1, 'storyPortrait': 2, 'cg': 2, 'background': 3, 'other': 8}.get(item.get('category'))
+    ranked = [(weight, item['id']) for item in items if (weight := rank(item)) is not None]
+    ranked.sort(key=lambda pair: pair[0])
+    primary = [value for weight, value in ranked if weight < 8]
+    if primary or any(item['kind'] == 'spine' for item in items):
+        return primary
+    return [value for _, value in ranked]
 
 
 def category(name):
@@ -143,6 +188,31 @@ def resolver(objects):
     return resolve
 
 
+def portrait_groups(tree, resolve):
+    """Current sprites use 1$1, 2$1 … in spriteGroups. Earlier portraits
+    use 1, 2 …, a separate alphaTex per sprite and a single FacePos."""
+    groups = tree.get('spriteGroups') or []
+    if not groups and 'FacePos' in tree and 'FaceSize' in tree:
+        groups = [tree]
+    result = []
+    for group in groups:
+        bodies, faces = [], []
+        for entry in group.get('sprites') or []:
+            sprite = resolve(entry.get('sprite'), 'Sprite')
+            if not sprite:
+                continue
+            alpha = resolve(entry.get('alphaTex'), 'Texture2D')
+            number = EXPRESSION.fullmatch(sprite.read().m_Name)
+            if number:
+                faces.append((int(number[1]), sprite, alpha, bool(entry.get('isWholeBody'))))
+            else:
+                bodies.append((sprite, alpha))
+        # Several older portraits have only full figures, each one a variant.
+        for body, alpha in bodies:
+            result.append((group, body, alpha, sorted(faces, key=lambda face: face[0])))
+    return result
+
+
 def game_character_bundles(roots, ids):
     """The current game bundles of operators: their art, chibis and dynamic illustrations, their
     voices in every language and their story portraits."""
@@ -198,6 +268,21 @@ class Resource:
                 alpha = alpha.resize(picture.size, Image.Resampling.BILINEAR)
             picture.putalpha(alpha)
         return picture
+
+    def write_png(self, output):
+        """Keep an already complete local PNG intact. A pack of expressions
+        can otherwise spend most of its first open re-encoding the same PNGs."""
+        if self.file is not None and self.alpha is None:
+            from PIL import Image
+            with Image.open(self.file) as image:
+                if image.width * image.height > MAX_PIXELS or self.file.stat().st_size > MAX_LOOSE:
+                    raise ValueError('Texture is too large')
+                if image.format == 'PNG' and not image.is_animated:
+                    shutil.copyfile(self.file, output)
+                    return image.size
+        picture = self.picture()
+        save_png(picture, output)
+        return picture.size
 
 
 def wav_length(resource):
@@ -300,7 +385,17 @@ class Contents:
                 continue
             binding = bindings.get(file, {})
             loose.append(Resource(binding.get('target', file.name), relative, file=file, bundle=binding.get('bundle')))
-        self.add_loose(loose)
+        # Converted story packs can contain a hundred unrelated bundles, each with
+        # its own "1$1" face. Group by binding, never by the hashed directory name.
+        story, remaining = {}, []
+        for resource in loose:
+            if resource.bundle and resource.bundle.lower().startswith('avg/characters/') and resource.name.lower().endswith('.png'):
+                story.setdefault(logical_path(resource.bundle), []).append(resource)
+            else:
+                remaining.append(resource)
+        for bundle, textures in sorted(story.items()):
+            self.add_story(bundle, textures)
+        self.add_loose(remaining)
         self.read_bundles(bundles)
         self.finish()
 
@@ -318,27 +413,38 @@ class Contents:
         """Low-resolution copies (illust_..#12b, .._2b) of a picture the list already shows are left out.
         Items of an operator with forms say which form (a profession) they belong to, and the
         operator's own illustrations their elite stage (_1 default, _1+ elite 1, _2 elite 2)."""
-        if self.roots:
+        for item in self.items:
+            location = item.get('bundle') or item['source']
+            if item['kind'] == 'image':
+                kind = story_category(location, item['name'])
+                if kind:
+                    item['category'] = kind
+                    if '__texture_' in item['name']:
+                        item['name'] = item['name'].split('__texture_')[-1]
+                        item['subject'] = subject(item['name'])
+        # Only a listing with multiple operator ids can have a row for professions.
+        # A first look at a single Mod need not unpack the game's data tables.
+        def operator(item):
+            named = item.get('subject') or PurePosixPath(item.get('bundle') or item['source']).name
+            owner = CHARACTER.search(named)
+            if owner:
+                return owner.group(0).lower()
+            story = re.search(r'avg_(\d+_[a-z][a-z0-9]*)_\d', named + '_0', re.I)
+            return 'char_' + story.group(1).lower() if story else None
+        owners = [operator(item) for item in self.items]
+        if self.roots and len(set(owners) - {None}) > 1:
             import gamedata
             try:
                 professions = {form: profession for forms in gamedata.operator_forms(self.roots).values() for form, profession in forms}
             except Exception as error:
                 self.warnings.append({'code': 'operatorForms', 'detail': str(error)[:240]})
                 professions = {}
-            for item in self.items:
-                named = item.get('subject') or PurePosixPath(item['source']).name
-                owner = CHARACTER.search(named)
-                owner = owner.group(0).lower() if owner else None
-                # Story portraits name their operator without the char_ (avg_1037_amiya3_1).
-                story = re.search(r'avg_(\d+_[a-z0-9]+?)_\d', named + '_0', re.I) if not owner else None
-                if story:
-                    owner = 'char_' + story.group(1).lower()
+            for item, owner in zip(self.items, owners):
                 if owner in professions:
                     item['form'] = professions[owner]
         for item in self.items:
             # Story portrait bundles name their pictures char_002_amiya_1 too; they are not elite art.
-            if item['source'].startswith(('avg/', 'game:avg/')):
-                item['category'] = 'storyPortrait'
+            if item.get('category') in ('storyPortrait', 'cg', 'background'):
                 continue
             stage = re.fullmatch(r'(char_\d+_[a-z0-9]+)_(1\+?|2)', item.get('subject') or '', re.I) if item['kind'] == 'image' else None
             if stage:
@@ -346,10 +452,10 @@ class Contents:
             # The special version of an outfit's art (sp_dyn_illust_…, …_sp).
             if re.search(r'^sp_|_sp(?:\.png)?$', item['name'], re.I):
                 item['special'] = True
-        stems = {key(re.sub(r'\.png$', '', item['name'], flags=re.I)) for item in self.items if item['kind'] == 'image'}
+        stems = {key(re.sub(r'\.png$', '', item['name'], flags=re.I)) for item in self.items if item.get('category') == 'illustration'}
         def copy(item):
             stem = key(re.sub(r'\.png$', '', item['name'], flags=re.I))
-            return item['kind'] == 'image' and item.get('type') != 'Texture2D' and stem.endswith('b') and stem[:-1] in stems
+            return item.get('category') == 'illustration' and item.get('type') != 'Texture2D' and stem.endswith('b') and stem[:-1] in stems
         dropped = {item['id'] for item in self.items if copy(item)}
         self.items = [item for item in self.items if item['id'] not in dropped]
         for value in dropped:
@@ -370,6 +476,62 @@ class Contents:
             return
         self.items.append(item)
         self.makers[item['id']] = maker
+
+    def add_story(self, bundle, textures):
+        colours = [res for res in textures if not ALPHA.search(PurePosixPath(res.name).stem)]
+        # A single picture already has everything needed. Without the game
+        # there is no face placement data, so keep the individual pictures.
+        if not self.roots or (len(colours) == 1 and not EXPRESSION.fullmatch(PurePosixPath(colours[0].name).stem.split('__texture_')[-1])):
+            self.add_loose(textures)
+            return
+        name = PurePosixPath(bundle).stem
+        self.add({'id': item_id('loose-portrait', bundle), 'kind': 'portrait', 'name': name,
+                  'source': textures[0].source, 'bundle': bundle, 'category': 'storyPortrait',
+                  'subject': name, 'origin': 'mod'},
+                 lambda out: self.write_bound_portrait(out, bundle, textures))
+
+    def write_bound_portrait(self, out, bundle, textures):
+        # Read the selected bundle only. Match the same Texture2Ds as a build
+        # (including disambiguated names), without building or saving a bundle.
+        from worker import bundle_records, normalized
+        by_name = {normalized(resource.name): resource for resource in textures}
+        for _, file in requested_bundles(self.roots, [bundle]):
+            records, _, _, env = bundle_records(file, return_env=True)
+            replacements = {id(record['object']): by_name[normalized(record['target'])]
+                            for record in records if normalized(record['target']) in by_name}
+            for asset in env.assets:
+                resolve = resolver(asset.objects)
+                groups = [group for tree in bundle_trees(asset.objects).values()
+                          for group in portrait_groups(tree, resolve)]
+                if not groups:
+                    continue
+                # Sprite data point at the colour texture. Some older components
+                # supply the mask directly, outside the Sprite's render data.
+                used = set()
+                def draw(sprite, alpha, output):
+                    render = sprite.read_typetree()['m_RD']
+                    main = resolve(render.get('texture'), 'Texture2D')
+                    alpha = alpha or resolve(render.get('alphaTexture'), 'Texture2D')
+                    colour = replacements.get(id(main))
+                    mask = replacements.get(id(alpha))
+                    if colour or mask:
+                        used.add(sprite.path_id)
+                    if colour is None and alpha is None:
+                        return write_sprite(sprite, None, output)
+                    if alpha and not mask:
+                        mask = Resource('', bundle, obj=alpha)
+                    return Resource('', bundle, file=colour.file if colour else None, obj=main, alpha=mask).write_png(output)
+                result = self.write_portrait(out, groups, draw)
+                if used:
+                    return result
+        # A game update can remove a bundle. Keep the Mod's complete figures
+        # available instead of substituting an unrelated figure from the game.
+        pictures, _ = pair_alpha(textures)
+        bodies = [res for key, res in sorted(pictures.items())
+                  if not EXPRESSION.fullmatch(key.split('__texture_')[-1]) and key.split('__texture_')[-1] != 'alpha']
+        if not bodies:
+            raise ValueError('Missing story portrait body')
+        return self.write_portrait(out, [({}, res, None, []) for res in bodies], lambda res, _, output: res.write_png(output))
 
     # Loose files: models by the names the tools give them, the rest by type.
     def add_loose(self, resources):
@@ -401,7 +563,7 @@ class Contents:
         for name, resource in sorted(pictures.items()):
             if name in used:
                 continue
-            if '__texture_' in name:
+            if '__texture_' in name and not story_category(resource.bundle, resource.name):
                 self.atlas_files.add(resource.source)
             self.add_picture(resource)
         for resource in alphas.values():
@@ -410,6 +572,8 @@ class Contents:
             suffix = PurePosixPath(resource.name).suffix.lower()
             if suffix in AUDIO_EXTS:
                 entry = {'id': item_id('audio', resource.source), 'kind': 'audio', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}
+                if resource.bundle:
+                    entry['bundle'] = resource.bundle
                 if suffix == '.wav':
                     entry['length'] = wav_length(resource)
                 self.add(entry, lambda out, resource=resource, suffix=suffix: self.write_audio(out, resource.data(), suffix))
@@ -417,7 +581,7 @@ class Contents:
                 self.add({'id': item_id('text', resource.source), 'kind': 'text', 'name': resource.name, 'source': resource.source, 'origin': 'mod'}, lambda out, resource=resource: self.write_text(out, resource.data()))
 
     def add_picture(self, resource, kind='image'):
-        self.add({'id': item_id(kind, resource.source, resource.name), 'kind': kind, 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': resource.source, 'origin': resource.origin, 'alpha': resource.alpha is not None},
+        self.add({'id': item_id(kind, resource.source, resource.name), 'kind': kind, 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': resource.source, 'origin': resource.origin, 'alpha': resource.alpha is not None, **({'bundle': resource.bundle} if resource.bundle else {})},
                  lambda out: self.write_picture(out, resource))
 
     def add_model(self, label, parts, bundle, identity, view=None):
@@ -427,6 +591,8 @@ class Contents:
         if missing and not self.roots:
             return
         item = {'id': item_id('spine', identity), 'kind': 'spine', 'name': label, 'category': category(label), 'role': role(label), 'subject': subject(label), 'source': (parts['skeleton'] or parts['atlases'][0][0]).source, 'origin': 'mod' if self.root else 'game'}
+        if bundle:
+            item['bundle'] = bundle
         if missing:
             item['borrowed'] = True
         def make(out):
@@ -543,30 +709,29 @@ class Contents:
                 bare = ALPHA.sub('', name)
                 if bare != name and bare in named:
                     alphas.setdefault(named[bare].path_id, obj)
+            portrait_textures = set()
+            for oid, tree in trees.items():
+                groups = portrait_groups(tree, resolve)
+                if not groups:
+                    continue
+                for _, body, _, faces in groups:
+                    for sprite in [body, *(entry[1] for entry in faces)]:
+                        used.add(sprite.path_id)
+                        texture = resolve(sprite.read_typetree().get('m_RD', {}).get('texture'), 'Texture2D')
+                        if texture:
+                            portrait_textures.add(texture.path_id)
+                name = groups[0][1].read().m_Name
+                self.add({'id': item_id('portrait', relative, oid), 'kind': 'portrait', 'name': re.sub(r'\$\d+$', '', name), 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'variants': len(groups)},
+                         lambda out, groups=groups: self.write_portrait(out, groups))
             merged = set()
             for main_id, alpha in alphas.items():
-                if main_id in used:
+                if main_id in used or main_id in portrait_textures:
                     continue
                 merged.add(main_id)
                 main = objects[main_id]
                 resource = Resource(main.read().m_Name + '.png', relative, obj=main, alpha=Resource('', relative, obj=alpha))
                 self.add({'id': item_id('picture', relative, main_id), 'kind': 'image', 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': relative, 'origin': 'mod' if self.root else 'game', 'alpha': True},
                          lambda out, resource=resource: self.write_picture(out, resource))
-            for oid, tree in trees.items():
-                # One story portrait per component; its sprite groups are variants of the figure (1$1…, 1$2…).
-                groups = []
-                for group in tree.get('spriteGroups', []) or []:
-                    entries = [(resolve(entry.get('sprite'), 'Sprite'), bool(entry.get('isWholeBody'))) for entry in group.get('sprites', [])]
-                    entries = [(sprite, whole) for sprite, whole in entries if sprite is not None]
-                    if len(entries) >= 2:
-                        groups.append((group, entries))
-                if not groups:
-                    continue
-                for _, entries in groups:
-                    used.update(sprite.path_id for sprite, _ in entries)
-                name = next((sprite.read().m_Name for sprite, _ in groups[0][1] if not re.match(r'^\d+\$', sprite.read().m_Name)), groups[0][1][0][0].read().m_Name)
-                self.add({'id': item_id('portrait', relative, oid), 'kind': 'portrait', 'name': re.sub(r'\$\d+$', '', name), 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'variants': len(groups)},
-                         lambda out, groups=groups: self.write_portrait(out, groups))
             for oid, obj in sorted(objects.items(), key=lambda entry: (entry[1].type.name, entry[0])):
                 kind = obj.type.name
                 # The pages a skeleton uses are part of it, not pictures of their own.
@@ -593,9 +758,8 @@ class Contents:
                     self.add(entry, lambda out, obj=obj: self.write_clip(out, obj))
 
     def write_picture(self, out, resource):
-        picture = resource.picture()
-        save_png(picture, out / 'image.png')
-        return {'image': 'image.png', 'width': picture.width, 'height': picture.height}
+        width, height = resource.write_png(out / 'image.png')
+        return {'image': 'image.png', 'width': width, 'height': height}
 
     def write_object_picture(self, out, obj):
         data = obj.read()
@@ -609,24 +773,23 @@ class Contents:
         save_png(picture, out / 'image.png')
         return {'image': 'image.png', 'width': picture.width, 'height': picture.height}
 
-    def write_portrait(self, out, groups):
+    def write_portrait(self, out, groups, draw=None):
         """A story portrait: per variant the figure, and its expressions in their numbered order. The
         figure is the sprite not named by a number (avg_4014_lunacu_1$1); an expression marked
         isWholeBody replaces the whole figure, the others go where the figure shows its face."""
         variants = []
-        for variant, (group, entries) in enumerate(groups, 1):
-            numbered = sorted(((int(re.match(r'^(\d+)\$', sprite.read().m_Name).group(1)), sprite, whole) for sprite, whole in entries if re.match(r'^\d+\$', sprite.read().m_Name)), key=lambda entry: entry[0])
-            bodies = [sprite for sprite, _ in entries if not re.match(r'^\d+\$', sprite.read().m_Name)]
-            body = sprite_canvas(bodies[0]) if bodies else sprite_canvas(max((sprite for sprite, _ in entries), key=lambda sprite: sprite_canvas(sprite).size[0]))
+        draw = draw or write_sprite
+        for variant, (group, sprite, alpha, numbered) in enumerate(groups, 1):
             name = f'v{variant}-body.png'
-            save_png(body, out / name)
+            width, height = draw(sprite, alpha, out / name)
             expressions = []
-            for number, sprite, whole in numbered:
+            for number, sprite, alpha, whole in numbered:
                 image = f'v{variant}-{number}.png'
-                save_png(sprite_canvas(sprite), out / image)
+                draw(sprite, alpha, out / image)
                 expressions.append({'number': number, 'image': image, 'whole': whole})
-            position, size = group.get('facePos', {}), group.get('faceSize', {})
-            variants.append({'image': name, 'width': body.width, 'height': body.height, 'expressions': expressions,
+            position = group.get('facePos') or group.get('FacePos') or {}
+            size = group.get('faceSize') or group.get('FaceSize') or {}
+            variants.append({'image': name, 'width': width, 'height': height, 'expressions': expressions,
                              'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}})
         return {'variants': variants}
 
@@ -686,7 +849,13 @@ class Contents:
         return {'text': 'text.txt', 'size': len(data), 'truncated': len(data) > MAX_TEXT}
 
 
-def sprite_canvas(sprite):
+def write_sprite(sprite, alpha, output):
+    picture = sprite_canvas(sprite, alpha)
+    save_png(picture, output)
+    return picture.size
+
+
+def sprite_canvas(sprite, alpha=None):
     """A sprite at its full rectangle: Unity packs sprites tightly and records the offset."""
     from PIL import Image
     data = sprite.read()
@@ -694,11 +863,14 @@ def sprite_canvas(sprite):
     tree = sprite.read_typetree()
     rect, offset = tree.get('m_Rect', {}), tree.get('m_RD', {}).get('textureRectOffset', {})
     width, height = round(rect.get('width', picture.width)), round(rect.get('height', picture.height))
-    if (width, height) == picture.size or width * height > MAX_PIXELS:
-        return picture
-    canvas = Image.new('RGBA', (width, height))
-    canvas.paste(picture, (round(offset.get('x', 0)), height - round(offset.get('y', 0)) - picture.height))
-    return canvas
+    if (width, height) != picture.size and width * height <= MAX_PIXELS:
+        canvas = Image.new('RGBA', (width, height))
+        canvas.paste(picture, (round(offset.get('x', 0)), height - round(offset.get('y', 0)) - picture.height))
+        picture = canvas
+    if alpha:
+        mask = Resource('', '', obj=alpha).picture().getchannel('R')
+        picture.putalpha(mask if mask.size == picture.size else mask.resize(picture.size, Image.Resampling.BILINEAR))
+    return picture
 
 
 def looks_alike(first, second):
@@ -727,7 +899,7 @@ def preview_is_atlas(root, atlas_files):
 
 def index(request, contents=None):
     contents = contents or Contents(request)
-    result = {'success': True, 'items': contents.items, 'bundles': [relative for relative, _ in contents.bundles], 'atlasFiles': sorted(contents.atlas_files), 'warnings': contents.warnings}
+    result = {'success': True, 'items': contents.items, 'cardItems': card_items(contents.items), 'bundles': [relative for relative, _ in contents.bundles], 'atlasFiles': sorted(contents.atlas_files), 'warnings': contents.warnings}
     if request.get('checkPreview') and contents.root is not None and contents.root.is_dir() and contents.atlas_files:
         result['previewIsAtlas'] = preview_is_atlas(contents.root, sorted(contents.atlas_files))
     return result

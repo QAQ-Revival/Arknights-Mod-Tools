@@ -1,5 +1,7 @@
 import json, os, struct, sys, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(os.environ.get('QAQR_ARKNIGHTS_TOOLS', Path(__file__).resolve().parents[1])) / 'python'))
 import preview, spine
 
@@ -104,6 +106,8 @@ class LooseMod(unittest.TestCase):
         model = next(item for item in index['items'] if item['name'] == 'dyn_illust_char_001_demo')
         self.assertEqual((model['role'], model['subject']), ('dynamic', 'char_001_demo'))
         self.assertNotIn('borrowed', model)
+        by_id = {item['id']: item['name'] for item in index['items']}
+        self.assertEqual([by_id[card] for card in index['cardItems']], [model['name'], 'illust_char_001_demo.png'])
         # Files a generated card picture may replace: atlas pages and effect textures.
         self.assertEqual(index['atlasFiles'], ['resources/char_001_demo__texture_glow.png', 'resources/dyn_illust_char_001_demo.png', 'resources/dyn_illust_char_001_demo[alpha].png'])
         # Only card pictures ask whether the root picture is a page (it reads large images).
@@ -128,6 +132,82 @@ class LooseMod(unittest.TestCase):
         (written / 'page1.png').unlink()
         self.assertEqual(preview.extract({'source': str(self.root), 'output': str(self.output), 'items': [model['id']]})['results'][model['id']]['model'], 'model.json')
         self.assertFalse((written / 'page1.png').exists())
+
+    def test_story_and_cg_use_managed_bindings_without_preview_files(self):
+        from PIL import Image
+        inputs = self.root / 'bound'
+        inputs.mkdir()
+        bindings = []
+        for i, (bundle, label) in enumerate([
+            ('avg/imgs/pack.ab', 'bg_sky'), ('avg/imgs/pack.ab', 'avg_0_1'),
+            ('avg/images/74_i01.ab', '74_i01'), ('avg/characters/avg_npc_005.ab', 'avg_npc_005'),
+            ('avg/characters/avg_npc_005.ab', 'avg_npc_005[alpha]'),
+        ]):
+            file = f'{i}.png'
+            Image.new('RGB', (2, 3), (50 + i, 10, 5)).save(inputs / file)
+            bindings.append({'file': file, 'bundle': bundle, 'target': f'{Path(bundle).stem}__texture_{label}.png'})
+        request = {'source': str(inputs), 'bindings': bindings}
+        result = preview.index(request)
+        items = {item['name']: item for item in result['items']}
+        self.assertEqual({name: item['category'] for name, item in items.items()},
+                         {'avg_npc_005.png': 'storyPortrait', 'avg_0_1.png': 'cg', '74_i01.png': 'cg', 'bg_sky.png': 'background'})
+        self.assertEqual(result['atlasFiles'], [])
+        self.assertEqual(result['cardItems'][-1], items['bg_sky.png']['id'])
+        npc = items['avg_npc_005.png']
+        self.assertEqual(npc['bundle'], 'avg/characters/avg_npc_005.ab')
+        cg = items['avg_0_1.png']
+        preview.extract(dict(request, output=str(self.output), items=[npc['id'], cg['id']]))
+        with Image.open(self.output / npc['id'] / 'image.png') as image:
+            self.assertEqual(image.getpixel((0, 0)), (53, 10, 5, 54))
+        self.assertEqual((self.output / cg['id'] / 'image.png').read_bytes(), (inputs / '1.png').read_bytes())
+        self.assertEqual(len(list(inputs.iterdir())), 5)
+
+    def test_bound_portrait_reads_only_the_selected_bundles_layout(self):
+        from PIL import Image
+        base = Path(self.temp.name)
+        game = base / 'game'
+        directory = game / 'Arknights_Data/StreamingAssets/AB/Windows/avg/characters'
+        directory.mkdir(parents=True)
+        exe = game / 'Arknights.exe'
+        exe.touch()
+        inputs = self.root / 'portraits'
+        inputs.mkdir()
+        bindings = []
+        for name in ['avg_npc_001', 'avg_npc_002']:
+            (directory / (name + '.ab')).touch()
+            for i, label in enumerate([name + '$1', '1$1', '2$1']):
+                file = f'{name}-{i}.png'
+                Image.new('RGBA', (4, 4), (10, 20, 30 + i, 255)).save(inputs / file)
+                bindings.append({'file': file, 'bundle': f'avg/characters/{name}.ab', 'target': f'{name}__texture_{label}.png'})
+        pointer = lambda oid: {'m_FileID': 0, 'm_PathID': oid}
+        objects, records, sprites = {}, [], []
+        for i, label in enumerate(['avg_npc_002$1', '1$1', '2$1']):
+            objects[10+i] = Objects.Obj(10+i, 'Texture2D')
+            objects[20+i] = Objects.Obj(20+i, 'Sprite', {'m_RD': {'texture': pointer(10+i)}}, name=label)
+            sprites.append({'sprite': pointer(20+i), 'isWholeBody': i == 2})
+            records.append({'target': bindings[3+i]['target'], 'object': objects[10+i]})
+        group = {'sprites': sprites, 'facePos': {'x': 15, 'y': 16}, 'faceSize': {'x': 8, 'y': 9}}
+        objects[1] = Objects.Obj(1, 'MonoBehaviour', {'spriteGroups': [group]})
+        env = SimpleNamespace(assets=[SimpleNamespace(objects=objects)])
+        request = {'source': str(inputs), 'gamePath': str(exe), 'bindings': bindings}
+        with patch('worker.bundle_records', return_value=(records, [], [], env)) as read:
+            contents = preview.Contents(request)
+            index = preview.index(request, contents)
+            read.assert_not_called()
+            self.assertEqual([entry['name'] for entry in index['items']], ['avg_npc_001', 'avg_npc_002'])
+            item = index['cardItems'][1]
+            result = preview.extract(dict(request, output=str(self.output), items=[item]), contents)['results'][item]
+            read.assert_called_once_with(directory / 'avg_npc_002.ab', return_env=True)
+        variant, = result['variants']
+        self.assertEqual(variant['face'], {'x': 15, 'y': 16, 'width': 8, 'height': 9})
+        self.assertEqual([(face['number'], face['whole']) for face in variant['expressions']], [(1, False), (2, True)])
+        self.assertEqual((self.output / item / variant['image']).read_bytes(), (inputs / 'avg_npc_002-0.png').read_bytes())
+        # Legacy single groups use plain numbers, capitalised placement fields and detached masks.
+        objects[21].name = '1'
+        sprites[1]['alphaTex'] = pointer(11)
+        legacy = {'sprites': sprites[:2], 'FacePos': {}, 'FaceSize': {}}
+        group, = preview.portrait_groups(legacy, preview.resolver(objects))
+        self.assertEqual(group[3][0], (1, objects[21], objects[11], False))
 
     def test_requests_outside_the_listing_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'Invalid preview selection'):

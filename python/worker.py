@@ -550,13 +550,10 @@ def serve():
                 raise ValueError("Only previews are served")
             with contextlib.redirect_stdout(sys.stderr):
                 if request["action"] == "preview-warm":
-                    # Reads what every listing of the game needs once: its manifest and operator forms.
-                    import gamedata
-                    from pc_layout import bundle_assets, game_roots
-                    roots = game_roots(request.get("gamePath"))
-                    if roots:
-                        bundle_assets(roots)
-                        gamedata.operator_forms(roots)
+                    # Requests share one worker. Only warm the file listings here:
+                    # unpacking the game's full asset index and profession table
+                    # blocks the first click even for Mods that never need them.
+                    game_roots(request.get("gamePath"))
                     result = {"success": True}
                 else:
                     key = request.get("cacheKey")
