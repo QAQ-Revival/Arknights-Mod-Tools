@@ -6,10 +6,7 @@ fields needed here are read, by their slots in the table layout (the same layout
 Ark-Unpacker's generated fbs/CN/charword_table.py describes).
 """
 import struct
-import re
-from collections import Counter, defaultdict
 from functools import lru_cache
-from pathlib import PurePosixPath
 
 import UnityPy
 
@@ -54,7 +51,7 @@ def table_bytes(roots, name):
     for relative, paths in (bundle_assets(roots) or {}).values():
         if not any(path.casefold().startswith('dyn/gamedata/excel/' + name) for path in paths):
             continue
-        file = next((root / relative for root in roots if (root / relative).is_file()), None)
+        file = next((file for root in roots if (file := checked_file(root, relative)).is_file()), None)
         if file is None:
             continue
         for obj in UnityPy.load(file.read_bytes()).objects:
@@ -127,48 +124,7 @@ def operator_forms(roots):
     return _forms(tuple(roots))
 
 
-# StoryReviewTable.groups -> group.name, group.unlockDatas -> storyTxt.
-# Join script references to actual image assets. Atlas numbers don't identify
-# a chapter: one atlas can supply several chapters and vice versa.
 def story_image_titles(roots):
-    manifest = bundle_assets(roots)
-    data = table_bytes(roots, 'story_review_table') if manifest else None
-    if not data:
-        return {}
-    fb = FlatBuffer(data[128:])
-    stories = defaultdict(set)
-    for entry in fb.vector(fb.u32(0), 0):
-        group = fb.table(entry, 1)
-        title = fb.string(group, 1)
-        for part in fb.vector(group, 16):
-            script = fb.string(part, 11)
-            if title and script:
-                stories[PurePosixPath(script).stem.casefold()].add(title)
-    pictures = defaultdict(set)
-    scripts = []
-    for key, (relative, paths) in manifest.items():
-        if key.startswith(('avg/imgs/', 'avg/images/', 'avg/bg/', 'avg/backgrounds/')):
-            for asset in paths:
-                pictures[PurePosixPath(asset).stem.casefold()].add(key)
-        elif key.startswith('anon/') and any(asset.startswith(('dyn/gamedata/story/activities/', 'dyn/gamedata/story/obt/')) for asset in paths):
-            scripts.append(relative)
-    counts = defaultdict(Counter)
-    image = re.compile(r'\bimage\s*=\s*"([^"\r\n]{1,150})"', re.I)
-    for relative in scripts:
-        file = next((f for root in roots if (f := checked_file(root, relative)).is_file()), None)
-        if not file:
-            continue
-        for obj in UnityPy.load(file.read_bytes()).objects:
-            if obj.type.name != 'TextAsset':
-                continue
-            asset = obj.read()
-            names = stories.get(asset.m_Name.casefold(), ())
-            if len(names) != 1:
-                continue
-            title, = names
-            for ref in set(image.findall(asset.m_Script)):
-                bundles = pictures.get(ref.casefold(), ())
-                if len(bundles) == 1:
-                    bundle, = bundles
-                    counts[bundle][title] += 1
-    return {key: dict(titles.most_common()) for key, titles in counts.items()}
+    """Legacy per-bundle title counts. New callers use the full story index."""
+    from story_index import story_index
+    return story_index(roots)['titles']
