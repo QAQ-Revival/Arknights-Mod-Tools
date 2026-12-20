@@ -121,6 +121,7 @@ class LooseMod(unittest.TestCase):
         results = preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ids})['results']
         written = self.output / model['id']
         description = json.loads((written / 'model.json').read_text(encoding='utf-8'))
+        self.assertEqual(description['role'], 'dynamic')
         self.assertEqual(description['skeleton']['slots'][0]['attachment'], 'body')
         self.assertEqual(description['atlas']['pages'][0]['image'], 'page1.png')
         from PIL import Image
@@ -132,6 +133,33 @@ class LooseMod(unittest.TestCase):
         (written / 'page1.png').unlink()
         self.assertEqual(preview.extract({'source': str(self.root), 'output': str(self.output), 'items': [model['id']]})['results'][model['id']]['model'], 'model.json')
         self.assertFalse((written / 'page1.png').exists())
+
+    def test_skinpacks_keep_both_illustrations_and_dynamic_forms_together(self):
+        from PIL import Image
+        root = self.root / 'skin'
+        root.mkdir()
+        character = 'char_1041_angel2'
+        outfit = character + '_iteration#6'
+        extra = character + '__texture_'
+        for suffix in ['.png', 'b.png']:
+            for stem in ['illust_' + outfit, extra + outfit + '_sp']:
+                Image.new('RGB', (4, 4)).save(root / (stem + suffix))
+        effect = extra + 'angel2_wing_sp.png'
+        Image.new('RGB', (4, 4)).save(root / effect)
+        for prefix in ['dyn_illust_', 'sp_dyn_illust_']:
+            name = prefix + outfit
+            (root / (name + '.skel')).write_bytes(skeleton())
+            (root / (name + '.atlas')).write_text(f'\n{name}.png\nsize: 4,4\n')
+            Image.new('RGB', (4, 4)).save(root / (name + '.png'))
+        listing = preview.index({'source': str(root)})
+        art = [i for i in listing['items'] if i.get('subject') == outfit]
+        self.assertCountEqual([(i['category'], i.get('special', False)) for i in art],
+                              [('illustration', False), ('illustration', True), ('dynamic', False), ('dynamic', True)])
+        self.assertEqual(len(listing['items']), 5)
+        self.assertCountEqual(listing['cardItems'], [i['id'] for i in art])
+        self.assertIn(effect, listing['atlasFiles'])
+        self.assertNotIn(extra + outfit + '_sp.png', listing['atlasFiles'])
+        self.assertEqual(preview.subject('sp_illust_' + outfit + '.png'), outfit)
 
     def test_story_and_cg_use_managed_bindings_without_preview_files(self):
         from PIL import Image

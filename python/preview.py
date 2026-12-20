@@ -28,6 +28,9 @@ ALPHA = re.compile(r'(?:\[alph[ae]\]|_alpha)$', re.I)
 PAGE = re.compile(r'__page(\d+)$', re.I)
 ATLAS = re.compile(r'__atlas(\d+)$', re.I)
 EXPRESSION = re.compile(r'^(\d+)(?:\$\d+)?$')
+# Converted skinpacks store the second form as an extra texture of the
+# same operator. Only unwrap a complete skin id, never an effect ending in _sp.
+EXTRA_ART = re.compile(r'^(char_\d+_[a-z0-9]+)__texture_(\1[_@][a-z0-9]+[#_]\d+_spb?\.png)$', re.I)
 
 
 def item_id(*parts):
@@ -95,7 +98,7 @@ def category(name):
         return 'enemy'
     if name.startswith(('token_', 'trap_')):
         return 'summon'
-    if re.match(r'^(?:illust_)?char_', name):
+    if re.match(r'^(?:(?:sp_)?illust_)?char_', name):
         return 'illustration'
     if name.startswith('avg_'):
         return 'storyPortrait'
@@ -123,8 +126,8 @@ def subject(name):
     char_003_kalts_boc#6): its name without the kind of picture or model and without an
     entrance mark. # and @ stay as the game writes them."""
     stem = re.sub(r'\.(?:png|skel|json|atlas)$', '', name, flags=re.I)
-    stem = re.sub(r'^(?:front_|back_|build_|(?:sp_|entry_)?dyn_(?:illust|portrait|entrance)_|illust_)', '', stem, flags=re.I)
-    return re.sub(r'_sp$', '', re.sub(r'_start(?=[#@]|$)', '', stem, flags=re.I), flags=re.I)
+    stem = re.sub(r'^(?:front_|back_|build_|(?:sp_|entry_)?dyn_(?:illust|portrait|entrance)_|(?:sp_)?illust_)', '', stem, flags=re.I)
+    return re.sub(r'_spb?$', '', re.sub(r'_start(?=[#@]|$)', '', stem, flags=re.I), flags=re.I)
 
 
 def camera_views(objects, trees, resolve):
@@ -450,7 +453,7 @@ class Contents:
             if stage:
                 item['stage'] = stage.group(2)
             # The special version of an outfit's art (sp_dyn_illust_…, …_sp).
-            if re.search(r'^sp_|_sp(?:\.png)?$', item['name'], re.I):
+            if re.search(r'^sp_|_spb?(?:\.png)?$', item['name'], re.I):
                 item['special'] = True
         stems = {key(re.sub(r'\.png$', '', item['name'], flags=re.I)) for item in self.items if item.get('category') == 'illustration'}
         def copy(item):
@@ -563,7 +566,12 @@ class Contents:
         for name, resource in sorted(pictures.items()):
             if name in used:
                 continue
-            if '__texture_' in name and not story_category(resource.bundle, resource.name):
+            art = EXTRA_ART.fullmatch(resource.name)
+            if art:
+                # Keep the original file and binding intact. The preview uses
+                # the same name as the Sprite in the game's own skinpack.
+                resource.name = art[2]
+            elif '__texture_' in name and not story_category(resource.bundle, resource.name):
                 self.atlas_files.add(resource.source)
             self.add_picture(resource)
         for resource in alphas.values():
@@ -601,7 +609,7 @@ class Contents:
             # A loose dynamic illustration is framed like the game bundle it replaces.
             if framing is None and item['role'] == 'dynamic' and bundle and self.roots:
                 framing = self.game_view(label, bundle)
-            return self.write_model(out, complete, framing)
+            return self.write_model(out, complete, framing, item['role'])
         self.add(item, make)
 
     def game_view(self, label, bundle):
@@ -793,7 +801,7 @@ class Contents:
                              'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}})
         return {'variants': variants}
 
-    def write_model(self, out, parts, view=None):
+    def write_model(self, out, parts, view, model_role):
         skeleton = skeleton_data(parts['skeleton'])
         pages, regions = [], []
         for atlas, textures in parts['atlases']:
@@ -810,7 +818,7 @@ class Contents:
             for region in description['regions']:
                 regions.append({**region, 'page': region['page'] + base})
         sources = {'skeleton': parts['skeleton'].origin, 'atlas': parts['atlases'][0][0].origin}
-        (out / 'model.json').write_text(json.dumps({'skeleton': skeleton, 'atlas': {'pages': pages, 'regions': regions}, 'origins': sources, **({'view': view} if view else {})}, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+        (out / 'model.json').write_text(json.dumps({'skeleton': skeleton, 'role': model_role, 'atlas': {'pages': pages, 'regions': regions}, 'origins': sources, **({'view': view} if view else {})}, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
         return {'model': 'model.json', 'pages': [page['image'] for page in pages], 'origins': {**sources, 'pages': sorted({page['origin'] for page in pages})}, **({'view': view} if view else {})}
 
     def write_audio(self, out, data, suffix):
