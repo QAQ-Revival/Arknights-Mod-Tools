@@ -13,11 +13,12 @@ import json
 import os
 import re
 import shutil
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 import fsb5
 import spine
-from pc_layout import CHARACTER, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
+from pc_layout import CHARACTER, _current_file, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
 
 MAX_LOOSE = 256 * 1024 * 1024
 MAX_TEXT = 2 * 1024 * 1024
@@ -456,6 +457,29 @@ def pair_alpha(resources):
     return pictures, alphas
 
 
+@lru_cache(maxsize=1)
+def theme_art(file, stamp):
+    """The game's theme chooser and art magazine store same-named sprites in different folders."""
+    import UnityPy
+    from worker import MAX_BUNDLE
+    if stamp[0] > MAX_BUNDLE:
+        raise ValueError('Theme gallery exceeds size limit')
+    result = {}
+    for asset in UnityPy.load(file.read_bytes()).assets:
+        for bundle in asset.objects.values():
+            if bundle.type.name != 'AssetBundle':
+                continue
+            for name, entry in bundle.read_typetree()['m_Container']:
+                match = re.search(r'/hometheme/(previewitem|artmagazinediyitem)/(tm_\w+)\.png$', name.casefold())
+                if not match:
+                    continue
+                obj = asset.objects.get(entry['asset']['m_PathID'])
+                if obj and obj.type.name == 'Sprite':
+                    kind = 'themePreview' if match[1] == 'previewitem' else 'themeIcon'
+                    result[match[2], kind] = obj
+    return result
+
+
 class Contents:
     def __init__(self, request):
         self.roots = game_roots(request.get('gamePath'))
@@ -483,6 +507,12 @@ class Contents:
         if self.root.is_file():
             if self.root.suffix.lower() not in ('.ab', '.bundle', '.unity3d'):
                 raise ValueError('Not an asset bundle')
+            theme = request.get('themeId')
+            if theme and re.fullmatch(r'tm_\w+', theme):
+                try:
+                    self.add_theme_art(theme)
+                except Exception as error:
+                    self.warnings.append({'code': 'themeArt', 'detail': str(error)[:240]})
             self.read_bundles([(self.root.name, self.root)])
             self.finish()
             return
@@ -520,6 +550,22 @@ class Contents:
         self.add_loose(remaining)
         self.read_bundles(bundles)
         self.finish()
+
+    def add_theme_art(self, theme):
+        for root in self.roots:
+            file = _current_file(root, 'arts/ui/hometheme/common.ab')
+            if not file:
+                continue
+            stat = file.stat()
+            art = theme_art(file, (stat.st_size, stat.st_mtime_ns))
+            for variant in (theme, theme + '_all', theme + '_form_2'):
+                for kind in ('themePreview', 'themeIcon'):
+                    obj = art.get((variant, kind))
+                    if obj:
+                        self.add({'id': item_id(kind, variant), 'kind': 'image', 'category': kind,
+                                  'name': variant, 'source': self.root.name, 'origin': 'game'},
+                                 lambda out, obj=obj: self.write_object_picture(out, obj))
+            break
 
     def read_bundles(self, bundles):
         if len(bundles) > 100:

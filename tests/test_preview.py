@@ -316,6 +316,21 @@ class LooseMod(unittest.TestCase):
 
 
 class Names(unittest.TestCase):
+    def test_theme_gallery_matches_the_sprite_and_its_folder_not_object_order(self):
+        icon, banner = (SimpleNamespace(type=SimpleNamespace(name='Sprite')) for _ in range(2))
+        def entry(folder, name, oid):
+            return ('dyn/arts/ui/hometheme/' + folder + '/' + name + '.png', {'asset': {'m_PathID': oid}})
+        rows = [entry('previewitem', 'tm_test', 1), entry('artmagazinediyitem', 'tm_test', 2),
+                entry('previewitem', 'tm_test', 3), entry('previewitem', 'tm_other', 1)]
+        bundle = SimpleNamespace(type=SimpleNamespace(name='AssetBundle'), read_typetree=lambda: {'m_Container': rows})
+        texture = SimpleNamespace(type=SimpleNamespace(name='Texture2D'))
+        assets = [SimpleNamespace(objects={0: bundle, 1: banner, 2: icon, 3: texture})]
+        with patch('UnityPy.load', return_value=SimpleNamespace(assets=assets)):
+            art = preview.theme_art(Path(__file__), (10, 1))
+        self.addCleanup(preview.theme_art.cache_clear)
+        self.assertIs(art['tm_test', 'themePreview'], banner)
+        self.assertIs(art['tm_test', 'themeIcon'], icon)
+
     def test_models_are_named_by_role_and_outfit(self):
         cases = {'dyn_illust_char_2023_ling_nian#12': ('dynamic', 'char_2023_ling_nian#12'), 'dyn_illust_char_2023_ling_nian_Start#12': ('entrance', 'char_2023_ling_nian#12'),
                  'dyn_illust_char_113_cqbw_epoque#7_Start': ('entrance', 'char_113_cqbw_epoque#7'), 'dyn_portrait_char_002_amiya': ('portrait', 'char_002_amiya'),

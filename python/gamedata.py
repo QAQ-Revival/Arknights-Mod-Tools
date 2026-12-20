@@ -86,7 +86,8 @@ def voice_titles(roots):
 
 # CharPatchTable: 0 infos, (operator id, PatchInfo{0 tmplIds, 1 default}); 1 patchChars, (id, CharacterData).
 # CharacterTable: 0 entries, (id, CharacterData). CharacterData: 26 profession (int32).
-PATCH_INFOS, PATCH_CHARS, PROFESSION = 0, 1, 26
+PATCH_INFOS, PATCH_CHARS = 0, 1
+APPELLATION, RARITY, PROFESSION = 16, 25, 26
 PROFESSIONS = {1: 'warrior', 2: 'sniper', 4: 'tank', 8: 'medic', 16: 'support', 32: 'caster', 64: 'special', 512: 'pioneer'}
 
 
@@ -133,7 +134,7 @@ def operator_forms(roots):
 # they deploy (token_..., trap_...). EnemyHandBookDataGroup: 1 enemyData, (id, {4 name}).
 @lru_cache(maxsize=2)
 def _resource_names(roots):
-    names = {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}, 'tokens': {}, 'enemies': {}}
+    names = {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}, 'tokens': {}, 'enemies': {}, 'operators': {}}
 
     def put(kind, key, name):
         if key and name and name.strip():
@@ -150,13 +151,29 @@ def _resource_names(roots):
             put('themes', fb.string(entry, 0), fb.string(entry, 5))
         for entry in fb.vector(cards, 2) if cards else []:
             put('namecards', fb.string(entry, 0), fb.string(fb.table(entry, 1), 1))
-    data = table_bytes(list(roots), 'character_table')
-    if data:
+    # CharacterData is shared with the alternative forms in CharPatchTable.
+    # RarityRank is zero-based. A missing scalar is the default, TIER_1.
+    for table_name, slot in [('character_table', 0), ('char_patch_table', PATCH_CHARS)]:
+        data = table_bytes(list(roots), table_name)
+        if not data:
+            continue
         fb = FlatBuffer(data[128:])
-        for entry in fb.vector(fb.u32(0), 0):
+        for entry in fb.vector(fb.u32(0), slot):
             key = fb.string(entry, 0)
-            if key and key.startswith(('token_', 'trap_')):
-                put('tokens', key, fb.string(fb.table(entry, 1), 0))
+            value = fb.table(entry, 1)
+            if not key or not value:
+                continue
+            if key.startswith(('token_', 'trap_')):
+                put('tokens', key, fb.string(value, 0))
+            elif key.startswith('char_'):
+                rarity = fb.field(value, RARITY)
+                stars = fb.u32(rarity) + 1 if rarity else 1
+                profession = fb.field(value, PROFESSION)
+                role = PROFESSIONS.get(fb.u32(profession)) if profession else None
+                names['operators'][key.casefold()] = {
+                    'name': fb.string(value, 0), 'en': fb.string(value, APPELLATION),
+                    'rarity': stars if stars <= 6 else None, 'profession': role.upper() if role else None,
+                }
     data = table_bytes(list(roots), 'enemy_handbook_table')
     if data:
         fb = FlatBuffer(data[128:])

@@ -28,6 +28,9 @@ def flatbuffer(root):
         out.extend(struct.pack('<i', position - vtable) + bytes(4 * len(slots)))
         for index, slot in enumerate(slots):
             value, at = fields[slot], position + 4 + 4 * index
+            if isinstance(value, int):
+                struct.pack_into('<I', out, at, value)
+                continue
             if isinstance(value, dict):
                 target = table(value)
             else:
@@ -75,8 +78,18 @@ class ResourceNames(unittest.TestCase):
             'audio/sound_beta_2/music/beta1/m_sys_void_intro': '生命流', 'audio/sound_beta_2/music/beta1/m_sys_void_loop': '生命流',
             'audio/sound_beta_2/music/beta1/m_sys_void': '生命流', 'audio/sound_beta_2/music/act1/m_bat_boss': '终局'})
 
+    def test_operator_fields_include_the_zero_rank_and_patch_forms(self):
+        names = self.read({
+            'character_table': flatbuffer({0: [{0: 'char_179_cgbird', 1: {0: '夜莺', 16: 'Nightingale', 25: 5, 26: 8}},
+                                             {0: 'char_285_medic2', 1: {0: 'Lancet-2', 26: 8}}]}),
+            'char_patch_table': flatbuffer({1: [{0: 'char_1001_amiya2', 1: {0: '阿米娅', 25: 4, 26: 1}}]})})
+        self.assertEqual(names['operators']['char_179_cgbird'],
+                         {'name': '夜莺', 'en': 'Nightingale', 'rarity': 6, 'profession': 'MEDIC'})
+        self.assertEqual(names['operators']['char_285_medic2']['rarity'], 1)
+        self.assertEqual(names['operators']['char_1001_amiya2']['profession'], 'WARRIOR')
+
     def test_a_game_without_the_tables_has_no_names(self):
-        self.assertEqual(self.read({}), {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}, 'tokens': {}, 'enemies': {}})
+        self.assertEqual(self.read({}), {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}, 'tokens': {}, 'enemies': {}, 'operators': {}})
 
 
 if __name__ == '__main__':
