@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -15,6 +16,7 @@ import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
+from texture_pairs import companions, read_rgba, scaled, stock_effect, use_mask
 from file_hashes import FileHashes
 from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, game_version, read_bindings, relative_path, relocations
 
@@ -117,14 +119,50 @@ class Pool:
 
 def target_names(task):
     """The names of every object of an original a Mod file can replace."""
-    relative, original, aliases = task
+    relative, original, aliases, inferred = task
     records, _, _ = bundle_records(Path(original), **({'aliases': aliases} if aliases else {}))
-    return [record['target'] for record in records]
+    split = {normalized(r['target']) for r in records if r.get('alphaObject')}
+    # Only migrating legacy hits. An opaque colour and its separate mask
+    # already made the correct v1 output. Avoid rewriting those large bundles.
+    for key, file in inferred:
+        if key in split and use_mask(read_rgba(file), True):
+            split.discard(key)
+    return [record['target'] for record in records], split
 
 
 def _child_started():
     # The worker's stdout carries its answer to the manager and nothing else.
     sys.stdout = sys.stderr
+
+
+def texture_replacements(record, file, companion, explicit):
+    """Follow the game's actual material/Sprite, retaining its object graph."""
+    image = read_rgba(file)
+    mask = record.get('alphaObject')
+    if record.get('alphaAmbiguous'):
+        # A shared material may also be used without a mask. Keep direct
+        # replacements, never invent an unproven channel conversion.
+        if companion and not explicit:
+            raise ValueError('Ambiguous separate alpha for ' + record['target'])
+        yield record['object'], image
+        return
+    if companion and use_mask(image, companion[1]):
+        if mask is None:
+            image.putalpha(scaled(read_rgba(companion[0]).getchannel('R'), image.size))
+        elif not explicit:
+            yield mask, read_rgba(companion[0])
+    elif mask and not explicit:
+        # The game uses a separate texture but this Mod already has an alpha channel.
+        if not record.get('alphaTransformCompatible', True):
+            raise ValueError('Separate alpha uses different UV transforms for ' + record['target'])
+        original = mask.read()
+        channel = scaled(image.getchannel('A'), (original.m_Width, original.m_Height))
+        yield mask, channel.convert('RGBA')
+    yield record['object'], image
+
+
+def pixels(image):
+    return image.size, hashlib.sha256(image.tobytes()).digest()
 
 
 def build_one(task):
@@ -136,38 +174,62 @@ def build_one(task):
     aliases = [(stem, paths) for stem, paths in task['aliases']]
     records, _, platforms, env = bundle_records(original, return_env=True, **({'aliases': aliases} if aliases else {}))
     by_target = {record['target']: record for record in records}
-    selected = [(by_target[target], file) for target, file in targets]
+    selected = [(by_target[target], file) for target, file in targets if target is not None]
+    pairs = task.get('companions', {})
     if any(platform not in (5, 19) for platform in platforms):
         raise ValueError("The selected game has non-Windows bundle resources")
     before_ids = sorted((obj.path_id, obj.type.name) for obj in env.objects)
     identity = lambda obj: (obj.assets_file.name, obj.path_id)
-    selected_ids = {identity(record['object']) for record, _ in selected}
-    preserved = {identity(obj): hashlib.sha256(obj.get_raw_data()).digest() for obj in env.objects if identity(obj) not in selected_ids}
-    changed = []
-    written = {}
+    # Resolve conflicts before generating any mask. A losing colour must never
+    # contribute its alpha to the winning Mod.
+    winners = {}
     for record, file in selected:
         oid = identity(record['object'])
-        file_hash = file_hashes[str(file)]
-        if oid in written:
-            previous_file, previous_hash = written[oid]
-            pair = tuple(sorted(((previous_file, previous_hash), (file.relative_to(source).as_posix(), file_hash))))
-            if previous_hash != file_hash and pair not in approved_pairs:
+        if oid in winners:
+            previous = winners[oid][1]
+            pair = tuple(sorted((p.relative_to(source).as_posix(), file_hashes[str(p)]) for p in (previous, file)))
+            if pair[0][1] != pair[1][1] and pair not in approved_pairs:
                 raise ValueError('Conflicting modifications to the same PC object: ' + relative + ' / ' + record['target'])
-            if previous_hash == file_hash:
-                continue
-        written[oid] = (file.relative_to(source).as_posix(), file_hash)
-        data = record["object"].read()
+        winners[oid] = record, file
+    # Apply paired masks through the winning colour. A genuinely separate
+    # mask-only override stays independent.
+    for record, file in selected:
+        alpha = record.get('alphaObject')
+        if not alpha or identity(alpha) not in winners:
+            continue
+        alpha_file = winners[identity(alpha)][1]
+        pair = pairs.get(str(file))
+        if pair and pair[0] == str(alpha_file):
+            del winners[identity(alpha)]
+    direct_files = {str(f) for _, f in winners.values()}
+    changed = []
+    expected = {}
+    labels = {identity(r['object']): r['target'] for r in records}
+    for record, file in winners.values():
         if record["kind"] == "texture":
-            with Image.open(file) as image:
-                if image.width * image.height > 64 * 1024 * 1024:
-                    raise ValueError("Texture is too large")
-                data.set_image(image.convert("RGBA"), target_format=TextureFormat.RGBA32)
+            alpha = record.get('alphaObject')
+            companion = pairs.get(str(file))
+            explicit = identity(alpha) in winners if alpha else companion and companion[0] in direct_files
+            for obj, image in texture_replacements(record, file, companion, explicit):
+                oid = identity(obj)
+                signature = pixels(image)
+                if oid in expected and expected[oid] != signature:
+                    raise ValueError('Conflicting separate alpha for ' + record['target'])
+                data = obj.read()
+                data.set_image(image, target_format=TextureFormat.RGBA32)
+                data.save()
+                expected[oid] = signature
+                changed.append(labels.get(oid, data.m_Name))
         elif record["kind"] == "spine":
-            data.m_Script = file.read_bytes().decode("utf-8", "surrogateescape")
+            data = record['object'].read()
+            raw = file.read_bytes()
+            data.m_Script = raw.decode("utf-8", "surrogateescape")
+            data.save()
+            expected[identity(record['object'])] = raw
+            changed.append(record['target'])
         else:
             raise ValueError("Unsupported resource binding")
-        data.save()
-        changed.append(record["target"])
+    preserved = {identity(obj): hashlib.sha256(obj.get_raw_data()).digest() for obj in env.objects if identity(obj) not in expected}
     if len(env.files) != 1:
         raise ValueError("Unexpected bundle root layout")
     encoded = next(iter(env.files.values())).save(packer="lz4")
@@ -178,21 +240,20 @@ def build_one(task):
     if sorted({int(asset.target_platform) for asset in checked.assets}) != platforms:
         raise ValueError("Generated bundle platform changed")
     checked_objects = {identity(obj): obj for obj in checked.objects}
-    for oid, expected in preserved.items():
-        if hashlib.sha256(checked_objects[oid].get_raw_data()).digest() != expected:
+    for oid, original_digest in preserved.items():
+        if hashlib.sha256(checked_objects[oid].get_raw_data()).digest() != original_digest:
             raise ValueError("An unrelated PC object changed during serialization")
-    for record, file in selected:
-        actual = checked_objects[identity(record["object"])].read()
-        if record["kind"] == "texture":
-            with Image.open(file) as expected:
-                if actual.image.convert("RGBA").tobytes() != expected.convert("RGBA").tobytes():
-                    raise ValueError("Texture pixel round-trip check failed")
-        elif actual.m_Script.encode("utf-8", "surrogateescape") != file.read_bytes():
+    for oid, signature in expected.items():
+        actual = checked_objects[oid].read()
+        if isinstance(signature, tuple):
+            if pixels(actual.image.convert('RGBA')) != signature:
+                raise ValueError("Texture pixel round-trip check failed")
+        elif actual.m_Script.encode("utf-8", "surrogateescape") != signature:
             raise ValueError("Spine byte round-trip check failed")
     replacement = 'bundles/' + relative
     place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
-            "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "textureLayout": 2, "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -348,7 +409,8 @@ def _build(request, hashes, pool):
         if file.suffix.lower() not in (".png", ".skel", ".atlas", ".json"):
             raise ValueError("Source loader supports character PNG/Spine resources only: " + file.name)
         binding = bindings.get(file, {})
-        mod = file.relative_to(source).parts[0]
+        path = file.relative_to(source).parts
+        mod = path[0] if len(path) > 1 else ''
         if mod not in excluded:
             resources.append({'file': file, 'key': normalized(binding.get('target', file.name)), 'bundle': binding.get('bundle'), 'mod': mod})
     hash_file = hashes.digest
@@ -398,6 +460,8 @@ def _build(request, hashes, pool):
     for item in resources:
         if item['bundle'] in moved:
             item['bundle'] = moved[item['bundle']][0]
+    pairs = companions(resources)
+
     def records_of(relative, original, **options):
         found = aliases.get(relative.casefold())
         return bundle_records(original, **options, **({'aliases': found} if found else {}))
@@ -414,6 +478,7 @@ def _build(request, hashes, pool):
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             records, _, _ = records_of(relative, original)
             names = [record['target'] for record in records]
+            names_read[relative, original_hash] = names, {normalized(r['target']) for r in records if r.get('alphaObject')}
         scanned_targets[key] = names
         return names
     def remembered_assets(relative):
@@ -433,7 +498,11 @@ def _build(request, hashes, pool):
             def scope_bundle(file):
                 bundle = scope_bindings.get(file, {}).get('bundle')
                 return moved[bundle][0] if bundle in moved else bundle
-            scope_items = [(normalized(scope_bindings.get(file, {}).get('target', file.name)), scope_bundle(file)) for file in scope_files]
+            scope_inputs = [{'file': file, 'key': normalized(scope_bindings.get(file, {}).get('target', file.name)),
+                             'bundle': scope_bundle(file)} for file in scope_files]
+            # A split mask with no target of its own travels with the colour.
+            attached = {mask for mask, _ in companions(scope_inputs).values()}
+            scope_items = [(item['key'], item['bundle']) for item in scope_inputs if item['file'] not in attached]
             scope_ids = {match.lower() for file in scope_files for match in CHARACTER.findall(file.name)}
             scope_ids.update(character_hints(request))
             scope_requested = [bundle or key for key, bundle in scope_items]
@@ -484,6 +553,7 @@ def _build(request, hashes, pool):
             raise ValueError('Too many bundles in a single preparation')
         if scoped and affected.difference(relative.casefold() for relative, _ in selected_originals):
             raise ValueError('A previously loaded game bundle is missing; restart and prepare Mods against the current game version')
+        legacy, legacy_inputs, inferred = {}, {}, {}
         def select_inputs(relative, names):
             selected, matched = [], {}
             for target in names:
@@ -492,6 +562,24 @@ def _build(request, hashes, pool):
                         selected.append((target, item['file']))
                         matches.setdefault(item['file'], []).append((relative, target))
                         matched[item['file']] = item
+            # Inputs consumed by another texture still belong to this bundle's
+            # fingerprint, reload ownership and ambiguity checks.
+            def consume(file):
+                if file not in matched:
+                    selected.append((None, file))
+                    matches.setdefault(file, []).append((relative, None))
+                    matched[file] = resources[position[file]]
+            for file in list(matched):
+                if file in pairs:
+                    consume(pairs[file][0])
+            if relative.lower().startswith('arts/ui/namecardskin/'):
+                stem = PurePosixPath(relative.lower()).stem
+                owners = {item['mod'] for item in matched.values() if item['key'] == stem + '__texture_bg.png'}
+                for item in by_bundle.get(relative.casefold(), ()):
+                    file = item['file']
+                    if (item['mod'] in owners and file not in matched
+                            and stock_effect(relative.lower(), item['key'], lambda: hash_resource(file))):
+                        consume(file)
             return selected, sorted(matched.values(), key=lambda item: position[item['file']])
         for index, (relative, original) in enumerate(selected_originals):
             if not scoped:
@@ -504,6 +592,17 @@ def _build(request, hashes, pool):
             previous = cache.get(relative.casefold()) if fully_bound else ()
             fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs, previous)
             cached = cached_bundle(cache, relative, before_hash, fingerprints[relative], hash_file)
+            if (cached and not dry_run and cached[0].get('textureLayout') != 2
+                    and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
+                # A v1 build did not extract embedded alpha for split game
+                # materials. Inspect the original once, keep unaffected outputs.
+                legacy[relative] = cached
+                legacy_inputs[relative] = selected
+                count = Counter(i['key'] for i in items)
+                inferred[relative] = [(i['key'], i['file']) for i in items
+                                      if count[i['key']] == 1 and i['file'] in pairs and pairs[i['file']][1]]
+                queued.append((relative, original, before_hash))
+                continue
             if cached:
                 entry, file = cached
                 if fully_bound:
@@ -524,16 +623,28 @@ def _build(request, hashes, pool):
             elif scoped:
                 removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
         # Each original that must be made again is read for the names of its objects, several at once.
-        unread = [(relative, str(original), aliases.get(relative.casefold(), [])) for relative, original, before_hash in queued if (relative, before_hash) not in names_read]
+        unread = [(relative, str(original), aliases.get(relative.casefold(), []), inferred.get(relative, ()))
+                  for relative, original, before_hash in queued if (relative, before_hash) not in names_read]
         if unread:
             def progress(done, *_):
                 if not scoped:
                     report('scan', len(selected_originals) - len(unread) + done, len(selected_originals))
-            for (relative, _, _), names in zip(unread, pool.run(target_names, unread, progress)):
-                names_read[relative, next(before_hash for name, _, before_hash in queued if name == relative)] = names
+            source_hashes = {name: before_hash for name, _, before_hash in queued}
+            for (relative, *_), names in zip(unread, pool.run(target_names, unread, progress)):
+                names_read[relative, source_hashes[relative]] = names
         for relative, original, before_hash in queued:
-            selected, _ = select_inputs(relative, names_read[relative, before_hash])
-            if selected:
+            names, split = names_read[relative, before_hash]
+            if fully_bound:
+                selected, _ = select_inputs(relative, names)
+            else:
+                selected = legacy_inputs[relative]
+            if relative in legacy and not any(target and normalized(target) in split and
+                    (file not in pairs or pairs[file][1]) for target, file in selected):
+                entry, file = legacy[relative]
+                reused.append(({**entry, 'textureLayout': 2, 'source': original.relative_to(game.parent).as_posix(),
+                                'inputs': sorted(f.relative_to(source).as_posix() for _, f in selected),
+                                'assets': remembered_assets(relative)}, file))
+            elif selected:
                 loaded.append((relative, original, before_hash, selected))
             elif scoped:
                 removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
@@ -607,6 +718,7 @@ def _build(request, hashes, pool):
             tasks.append({'relative': relative, 'original': str(original), 'beforeHash': before_hash, 'source': str(source), 'stage': str(stage),
                           'sourcePath': original.relative_to(game.parent).as_posix(), 'targets': [(target, str(file)) for target, file in targets],
                           'fileHashes': {str(file): hash_resource(file) for _, file in targets}, 'approvedPairs': approved_pairs,
+                          'companions': {str(f): (str(pairs[f][0]), pairs[f][1]) for _, f in targets if f in pairs},
                           'aliases': aliases.get(relative.casefold(), []), 'inputFingerprint': fingerprints[relative][0], 'assets': remembered_assets(relative)})
         if in_place and tasks:
             report('build', 0, len(tasks))

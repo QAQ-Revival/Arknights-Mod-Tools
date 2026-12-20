@@ -17,6 +17,7 @@ from UnityPy.enums import CompressionFlags
 from UnityPy.export import Texture2DConverter
 from UnityPy.helpers import CompressionHelper
 from lz4ak import decompress_lz4ak
+from texture_pairs import companions, normalized, read_rgba, scaled, stock_effect, use_mask
 from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
 
 CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
@@ -30,10 +31,6 @@ def safe_name(name):
     if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", name, re.I):
         raise ValueError("Reserved resource name")
     return name
-
-
-def normalized(name):
-    return re.sub(r"(?:\[alphe?\]|_alpha)(?=\.png$)", "[alpha]", name.lower().replace("#", "_").replace("@", "_")).removeprefix("illust_")
 
 
 def source_files(root, *, max_files=20000, manifests=None):
@@ -116,6 +113,13 @@ def bundle_records(file, return_env=False, aliases=()):
                     for pointer in container_data.m_PreloadTable[info.preloadIndex:info.preloadIndex + info.preloadSize]:
                         if pointer.m_FileID == 0:
                             contexts.setdefault(pointer.m_PathID, set()).add(Path(container).stem)
+            elif obj.type.name == 'Sprite':
+                rd = obj.read_typetree().get('m_RD', {})
+                main, mask = rd.get('texture', {}), rd.get('alphaTexture', {})
+                if main.get('m_FileID') == 0 and main.get('m_PathID') and mask.get('m_PathID'):
+                    main_id = main['m_PathID']
+                    alpha_refs.setdefault(main_id, set()).add(mask['m_PathID'] if mask.get('m_FileID') == 0 else None)
+                    alpha_transforms.setdefault(main_id, True)
             elif obj.type.name == 'Material':
                 material = obj.read_typetree()
                 properties = dict(material.get('m_SavedProperties', {}).get('m_TexEnvs', []))
@@ -499,6 +503,31 @@ def run(request, *, payload_sink=None):
                 choices = scoped
         return choices
 
+    # Diagnose the same companions as a launch. When exporting a loose Mod
+    # for a game that no longer has the mask, write a single RGBA resource.
+    consumed = set()
+    if not bundles and baseline:
+        loose = {item['file']: item for item in candidates}
+        pairs = companions([dict(item, key=normalized(item['target'])) for item in candidates])
+        for colour, (mask, inferred) in pairs.items():
+            choices = candidate_choices(loose[colour])
+            if len(choices) != 1 or candidate_choices(loose[mask]) or choices[0].get('alphaAmbiguous'):
+                continue
+            alpha = choices[0].get('alphaObject')
+            if alpha is None:
+                loose[colour]['mergeMask'] = (mask, inferred)
+                consumed.add(mask)
+            else:
+                linked = [r for r in baseline if r['object'] is alpha]
+                if len(linked) == 1:
+                    loose[mask]['linked'] = linked
+        for item in candidates:
+            bundle = (item.get('bundle') or '').lower()
+            if (bundle and not candidate_choices(item)
+                    and stock_effect(bundle, normalized(item['target']), lambda: hashlib.sha256(item['file'].read_bytes()).hexdigest())
+                    and any(other.get('bundle') == item['bundle'] and normalized(other['target']) == Path(bundle).stem + '__texture_bg.png'
+                            and len(candidate_choices(other)) == 1 for other in candidates)):
+                consumed.add(item['file'])
     merged_alphas = set()
     for candidate in candidates:
         if not candidate.get('alphaObject'):
@@ -509,7 +538,9 @@ def run(request, *, payload_sink=None):
                 raise ValueError('Current PC texture has ambiguous alpha references')
             merged_alphas.add(id(candidate['alphaObject']))
     for item in candidates:
-        choices = candidate_choices(item)
+        if item.get('file') in consumed:
+            continue
+        choices = item.get('linked') or candidate_choices(item)
         matched = len(choices) == 1
         current = choices[0] if matched else None
         if not current and item.get('object') and id(item['object']) in merged_alphas:
@@ -525,8 +556,18 @@ def run(request, *, payload_sink=None):
         relative = ('resources/' + hashlib.sha256(bundle.lower().encode()).hexdigest()[:16] + '/' if bundle else '') + safe_name(name)
         comparison = 'unknown'
         if item["kind"] == "loose":
-            data = item["file"].read_bytes()
-            if item["file"].suffix.lower() == ".png":
+            if item.get('mergeMask'):
+                mask, inferred = item['mergeMask']
+                image = read_rgba(item['file'])
+                if use_mask(image, inferred):
+                    image.putalpha(scaled(read_rgba(mask).getchannel('R'), image.size))
+                stream = io.BytesIO()
+                image.save(stream, format='PNG')
+                data = stream.getvalue()
+                warnings.append({'code': 'alphaMerged', 'file': mask.name, 'asset': name})
+            else:
+                data = item["file"].read_bytes()
+            if not item.get('mergeMask') and item["file"].suffix.lower() == ".png":
                 from PIL import Image
                 with Image.open(io.BytesIO(data)) as image:
                     image.verify()
@@ -603,7 +644,10 @@ def serve():
                     game_roots(request.get("gamePath"))
                     result = {"success": True}
                 else:
-                    key = request.get("cacheKey")
+                    # Disk results survive a Mod toggle. The readers in Contents
+                    # capture absolute file paths, so they cannot follow a rename.
+                    stamp = request.get("cacheKey")
+                    key = (stamp, request.get("source")) if stamp else None
                     contents = listings.pop(key, None) if key else None
                     if contents is None:
                         contents = preview.Contents(request)

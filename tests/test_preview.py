@@ -97,6 +97,66 @@ class LooseMod(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_served_preview_reopens_readers_after_folder_toggle(self):
+        import io
+        import worker
+        name = 'illust_char_001_demo_2.png'
+        old = self.root.rename(self.root.with_name('DISABLED_mod'))
+        picture = old / 'resources' / name
+        picture.write_bytes((old / 'resources' / 'illust_char_001_demo.png').read_bytes())
+        answers = io.BytesIO()
+
+        def messages():
+            yield json.dumps({'id': 1, 'request': {'action': 'preview-index', 'cacheKey': 'same', 'source': str(old)}}).encode()
+            items = json.loads(answers.getvalue())['result']['items']
+            item = next(entry['id'] for entry in items if entry['name'] == name)
+            old.rename(self.root)
+            yield json.dumps({'id': 2, 'request': {'action': 'preview-extract', 'cacheKey': 'same',
+                              'source': str(self.root), 'output': str(self.output), 'items': [item]}}).encode()
+
+        with patch.object(sys, 'stdin', SimpleNamespace(buffer=messages())), patch.object(sys, 'stdout', SimpleNamespace(buffer=answers)):
+            worker.serve()
+        result = json.loads(answers.getvalue().splitlines()[-1])['result']
+        item, value = next(iter(result['results'].items()))
+        self.assertEqual((self.output / item / value['image']).read_bytes(), (self.root / 'resources' / name).read_bytes())
+
+    def test_a_transient_missing_picture_leaves_no_finished_item(self):
+        request = {'source': str(self.root), 'output': str(self.output)}
+        contents = preview.Contents(request)
+        item = next(entry for entry in contents.items if entry.get('category') == 'illustration')
+        request['items'] = [item['id']]
+        picture = self.root / item['source']
+        saved = picture.read_bytes()
+        picture.unlink()
+        self.assertIn('error', preview.extract(request, contents)['results'][item['id']])
+        self.assertEqual(list(self.output.iterdir()), [])
+        picture.write_bytes(saved)
+        self.assertEqual(preview.extract(request, contents)['results'][item['id']]['image'], 'image.png')
+
+    def test_converted_illustration_uses_its_own_mask_and_keeps_embedded_transparency(self):
+        from PIL import Image
+        folder = self.root / 'legacy'
+        folder.mkdir()
+        for suffix, alpha in [('2', 255), ('2b', 255), ('winter#4', 80)]:
+            stem = 'char_179_cgbird_' + suffix
+            Image.new('RGBA', (8, 8), (39, 77, 135, alpha)).save(folder / ('illust_' + stem + '.png'))
+            mask = Image.new('RGB', (4, 4), (0 if suffix != '2b' else 255, 255, 0))
+            mask.putpixel((3, 3), (255, 0, 0))
+            mask.save(folder / ('char_179_cgbird__texture_' + stem + '[alpha].png'))
+        request = {'source': str(folder), 'output': str(self.output)}
+        contents = preview.Contents(request)
+        names = {item['name']: item['id'] for item in contents.items}
+        self.assertEqual(set(names), {'illust_char_179_cgbird_2.png', 'illust_char_179_cgbird_winter#4.png'})
+        preview.extract(dict(request, items=list(names.values())), contents)
+        for name, item in names.items():
+            with Image.open(self.output / item / 'image.png') as image:
+                self.assertEqual(image.size, (8, 8))
+                if 'winter' in name:
+                    self.assertEqual(image.getchannel('A').getextrema(), (80, 80))
+                else:
+                    self.assertEqual(image.getpixel((0, 0)), (39, 77, 135, 0))
+                    self.assertEqual(image.getpixel((7, 7)), (39, 77, 135, 255))
+
     def test_models_pictures_and_audio_are_listed_and_written(self):
         index = preview.index({'source': str(self.root)})
         kinds = {item['name']: (item['kind'], item.get('category')) for item in index['items']}

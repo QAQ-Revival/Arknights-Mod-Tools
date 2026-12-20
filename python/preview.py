@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 
 import fsb5
 import spine
+from texture_pairs import ART_MASK, scaled, use_mask
 from pc_layout import CHARACTER, _current_file, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
 
 MAX_LOOSE = 256 * 1024 * 1024
@@ -292,6 +293,7 @@ class Resource:
 
     def __init__(self, name, source, origin='mod', file=None, obj=None, alpha=None, bundle=None):
         self.name, self.source, self.origin, self.file, self.obj, self.alpha, self.bundle = name, source, origin, file, obj, alpha, bundle
+        self.fallback_alpha = False
 
     def data(self):
         if self.file is not None:
@@ -314,12 +316,10 @@ class Resource:
             if data.m_Width * data.m_Height > MAX_PIXELS:
                 raise ValueError('Texture is too large')
             picture = texture_picture(data).convert('RGBA')
-        if self.alpha is not None:
+        if self.alpha is not None and use_mask(picture, self.fallback_alpha):
             # Unity's split alpha keeps the alpha in the red channel of a second texture.
             alpha = self.alpha.picture().getchannel('R')
-            if alpha.size != picture.size:
-                alpha = alpha.resize(picture.size, Image.Resampling.BILINEAR)
-            picture.putalpha(alpha)
+            picture.putalpha(scaled(alpha, picture.size))
         return picture
 
     def write_png(self, output):
@@ -454,6 +454,21 @@ def pair_alpha(resources):
     for name, resource in pictures.items():
         if resource.alpha is None and name in alphas:
             resource.alpha = alphas.pop(name)
+    # Converted art uses illust_<outfit> for the Sprite and
+    # <operator>__texture_<outfit>[alpha] for its separate transparency.
+    # Keep the stage, skin and low-resolution "b" suffix. A same-named
+    # material page has already claimed its mask above.
+    for name, mask in list(alphas.items()):
+        match = ART_MASK.fullmatch(name)
+        if not match or name in pictures:
+            continue
+        art = pictures.get('illust_' + match[2])
+        if not art or art.alpha is not None or art.bundle != mask.bundle:
+            continue
+        if not art.bundle and PurePosixPath(art.source).parent != PurePosixPath(mask.source).parent:
+            continue
+        art.alpha = alphas.pop(name)
+        art.fallback_alpha = True
     return pictures, alphas
 
 
@@ -782,8 +797,8 @@ class Contents:
             elif '__texture_' in name and not story_category(resource.bundle, resource.name):
                 self.atlas_files.add(resource.source)
             self.add_picture(resource)
-        for resource in alphas.values():
-            self.add_picture(resource)
+        # Separate masks are inputs, not additional illustrations or covers.
+        self.atlas_files.update(resource.source for resource in alphas.values())
         for resource in others:
             suffix = PurePosixPath(resource.name).suffix.lower()
             if suffix in AUDIO_EXTS:
@@ -1129,6 +1144,14 @@ def extract(request, contents=None):
         partial.mkdir()
         try:
             result = maker(partial)
+        except FileNotFoundError as error:
+            # A toggle may rename the source while an item is being read.
+            # Don't turn a transient miss into a permanent result.json.
+            shutil.rmtree(partial)
+            if request.get('source') and not root.exists():
+                raise
+            results[value] = {'error': str(error)[:500]}
+            continue
         except Exception as error:
             result = {'error': str(error)[:500]}
         (partial / 'result.json').write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
