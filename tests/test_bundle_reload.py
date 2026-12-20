@@ -67,6 +67,35 @@ def spine_library(root, names):
 
 
 class ScopedReload(unittest.TestCase):
+    def test_splitting_a_mod_reuses_the_same_inputs_but_changes_reload_ownership(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game, source, records, _, rebuilt = spine_library(root, ('a', 'b'))
+            output = root / 'out'
+            original = source / 'both'
+            original.mkdir()
+            manifest = '.qaqr-resources.json'
+            for name in ('a.skel', 'b.skel', manifest):
+                (source / name).rename(original / name)
+            request = {'gamePath': str(game), 'source': str(source), 'output': str(output)}
+            with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
+                initial = build_bundles(request)
+                self.assertEqual(initial['bundleCount'], 2)
+                (output / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': initial['bundles']}))
+                for entry in json.loads((original / manifest).read_text())['resources']:
+                    target = source / Path(entry['file']).stem
+                    target.mkdir()
+                    (original / entry['file']).rename(target / entry['file'])
+                    (target / manifest).write_text(json.dumps({'schemaVersion': 1, 'resources': [entry]}))
+                (original / manifest).unlink()
+                rebuilt.clear()
+                split = build_bundles(request)
+                self.assertEqual((split['reusedBundleCount'], rebuilt), (2, []))
+                self.assertEqual(sorted(b['inputs'] for b in split['bundles']), [['a/a.skel'], ['b/b.skel']])
+                (source / 'b/b.skel').write_bytes(b'new model')
+                changed = build_bundles(request)
+                self.assertEqual((changed['reusedBundleCount'], rebuilt), (1, ['b.ab']))
+
     def test_disabled_mod_removes_only_its_bundle(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
             root = Path(directory)

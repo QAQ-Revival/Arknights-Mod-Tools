@@ -88,15 +88,37 @@ def read_targets(directory):
     return {}
 
 
-def input_fingerprints(items, source, hash_file, approved_pairs):
+def input_fingerprints(items, source, hash_file, approved_pairs, previous=()):
     """The fingerprint of one bundle's inputs, then the one older builds stored.
     A conflict approval concerns the bundle both of its files go into; older
     builds counted every approval, so confirming one rebuilt every bundle."""
     inputs = [(item['file'].relative_to(source).as_posix(), item['key'], hash_file(item['file'])) for item in items]
     names = {name for name, _, _ in inputs}
-    def fingerprint(pairs):
-        return hashlib.sha256(json.dumps([inputs, pairs], ensure_ascii=False).encode('utf-8')).hexdigest()
-    return fingerprint(sorted(pair for pair in approved_pairs if all(name in names for name, _ in pair))), fingerprint(sorted(approved_pairs))
+    def fingerprint(pairs, rows=inputs):
+        return hashlib.sha256(json.dumps([rows, pairs], ensure_ascii=False).encode('utf-8')).hexdigest()
+    relevant = sorted(pair for pair in approved_pairs if all(name in names for name, _ in pair))
+    current = fingerprint(relevant), fingerprint(sorted(approved_pairs))
+    if not inputs or relevant or not previous:
+        return current
+    # An AB split changes only the deployment's top-level Mod ID. Verify
+    # the old fingerprint again using the *current* ordered targets and
+    # bytes. Ambiguous relative paths and conflict approvals never qualify.
+    tails = [name.partition('/')[2] for name, _, _ in inputs]
+    if not all(tails) or len(set(tails)) != len(inputs):
+        return current
+    for entry, _ in previous:
+        if entry.get('inputFingerprint') in current:
+            return current
+        old = entry.get('inputs')
+        if not isinstance(old, list) or len(old) != len(inputs) or not all(isinstance(n, str) for n in old):
+            continue
+        prior = {name.partition('/')[2]: name for name in old}
+        if prior.keys() != set(tails):
+            continue
+        renamed = [(prior[tail], key, digest) for tail, (_, key, digest) in zip(tails, inputs)]
+        if fingerprint([], renamed) == entry.get('inputFingerprint'):
+            return (*current, entry['inputFingerprint'])
+    return current
 
 
 def input_fingerprint(items, source, hash_file, approved_pairs):
@@ -326,10 +348,13 @@ def _build(request, hashes):
             selected = None
             if not fully_bound:
                 selected, items = select_inputs(relative, targets_of(relative, original, before_hash))
-            fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs)
+            previous = cache.get(relative.casefold()) if fully_bound else ()
+            fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs, previous)
             cached = cached_bundle(cache, relative, before_hash, fingerprints[relative], hash_file)
             if cached:
                 entry, file = cached
+                if fully_bound:
+                    entry['inputs'] = sorted(item['file'].relative_to(source).as_posix() for item in items)
                 reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix(), 'assets': remembered_assets(relative)}, file))
                 if fully_bound:
                     for item in items:
