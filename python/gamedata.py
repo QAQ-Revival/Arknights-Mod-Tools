@@ -129,9 +129,11 @@ def operator_forms(roots):
 # HomeBackgroundData: 2 homeBgDataList (0 bgId, 5 bgName), 4 themeList (0 id, 5 tmName).
 # NameCardV2Data: 2 skinData, (id, {1 name}).
 # AudioData: 0 bgmBanks (0 intro, 1 loop, 6 name), 5 musics (1 name, 2 bank).
+# CharacterTable: 0 entries, (id, CharacterData{0 name}): operators, and the summons and devices
+# they deploy (token_..., trap_...). EnemyHandBookDataGroup: 1 enemyData, (id, {4 name}).
 @lru_cache(maxsize=2)
 def _resource_names(roots):
-    names = {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}}
+    names = {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}, 'tokens': {}, 'enemies': {}}
 
     def put(kind, key, name):
         if key and name and name.strip():
@@ -148,6 +150,18 @@ def _resource_names(roots):
             put('themes', fb.string(entry, 0), fb.string(entry, 5))
         for entry in fb.vector(cards, 2) if cards else []:
             put('namecards', fb.string(entry, 0), fb.string(fb.table(entry, 1), 1))
+    data = table_bytes(list(roots), 'character_table')
+    if data:
+        fb = FlatBuffer(data[128:])
+        for entry in fb.vector(fb.u32(0), 0):
+            key = fb.string(entry, 0)
+            if key and key.startswith(('token_', 'trap_')):
+                put('tokens', key, fb.string(fb.table(entry, 1), 0))
+    data = table_bytes(list(roots), 'enemy_handbook_table')
+    if data:
+        fb = FlatBuffer(data[128:])
+        for entry in fb.vector(fb.u32(0), 1):
+            put('enemies', fb.string(entry, 0), fb.string(fb.table(entry, 1), 4))
     data = table_bytes(list(roots), 'audio_data')
     if data:
         fb = FlatBuffer(data[128:])
@@ -168,8 +182,9 @@ def _resource_names(roots):
 
 
 def resource_names(roots):
-    """The game's own names of things a Mod replaces whole, by kind and casefolded id: name cards
-    (nc_rhodes_light), home themes (tm_rhodes_day), home backgrounds (bg_rhodes_day), and music by
+    """The game's own names of things a Mod replaces, by kind and casefolded id: name cards
+    (nc_rhodes_light), home themes (tm_rhodes_day), home backgrounds (bg_rhodes_day), summons and
+    devices (token_10032_jesca2_jckshd, trap_024_npcsld), enemies (enemy_1007_slime), and music by
     its asset path (audio/sound_beta_2/music/<set>/<piece>, also with _intro and _loop)."""
     return _resource_names(tuple(roots))
 

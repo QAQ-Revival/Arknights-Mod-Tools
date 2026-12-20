@@ -62,17 +62,21 @@ class ResourceNames(unittest.TestCase):
                 0: [{0: 'Audio/Sound_Beta_2/Music/beta1/m_sys_void_intro', 1: 'Audio/Sound_Beta_2/Music/beta1/m_sys_void_loop', 6: 'void'},
                     {1: 'Audio/Sound_Beta_2/Music/act1/m_bat_boss', 6: 'boss'},
                     {1: 'Audio/Sound_Beta_2/Music/act1/m_bat_other', 6: 'not in the player'}],
-                5: [{0: 'm_void', 1: '生命流', 2: 'void'}, {0: 'm_boss', 1: ' 终局 ', 2: 'boss'}]})})
+                5: [{0: 'm_void', 1: '生命流', 2: 'void'}, {0: 'm_boss', 1: ' 终局 ', 2: 'boss'}]}),
+            'character_table': flatbuffer({0: [{0: 'char_002_amiya', 1: {0: '阿米娅'}}, {0: 'token_10032_jesca2_jckshd', 1: {0: '机动盾牌'}}, {0: 'trap_024_npcsld', 1: {0: '盾'}}]}),
+            'enemy_handbook_table': flatbuffer({1: [{0: 'enemy_1007_slime', 1: {0: 'enemy_1007_slime', 4: '源石虫'}}]})})
         self.assertEqual(names['namecards'], {'nc_rhodes_light': '决意'})
         self.assertEqual(names['themes'], {'tm_rhodes_day': '日间'})
         self.assertEqual(names['homeBackgrounds'], {'bg_rhodes_day': '视野'})
+        self.assertEqual(names['tokens'], {'token_10032_jesca2_jckshd': '机动盾牌', 'trap_024_npcsld': '盾'}, 'operators are named by the roster')
+        self.assertEqual(names['enemies'], {'enemy_1007_slime': '源石虫'})
         # A piece is found by its own bundle, or by the bundle of its opening or of its loop.
         self.assertEqual(names['music'], {
             'audio/sound_beta_2/music/beta1/m_sys_void_intro': '生命流', 'audio/sound_beta_2/music/beta1/m_sys_void_loop': '生命流',
             'audio/sound_beta_2/music/beta1/m_sys_void': '生命流', 'audio/sound_beta_2/music/act1/m_bat_boss': '终局'})
 
     def test_a_game_without_the_tables_has_no_names(self):
-        self.assertEqual(self.read({}), {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}})
+        self.assertEqual(self.read({}), {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}, 'tokens': {}, 'enemies': {}})
 
 
 if __name__ == '__main__':
