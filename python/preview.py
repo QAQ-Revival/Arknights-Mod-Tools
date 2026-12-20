@@ -31,6 +31,7 @@ EXPRESSION = re.compile(r'^(\d+)(?:\$\d+)?$')
 # Converted skinpacks store the second form as an extra texture of the
 # same operator. Only unwrap a complete skin id, never an effect ending in _sp.
 EXTRA_ART = re.compile(r'^(char_\d+_[a-z0-9]+)__texture_(\1[_@][a-z0-9]+[#_]\d+_spb?\.png)$', re.I)
+EXTRA_BATTLE = re.compile(r'^(char_\d+_[a-z0-9]+)__texture_\1(?:[_@][a-z0-9]+[#_]\d+)?(?:__binding_[a-f0-9]+)?\.png$', re.I)
 
 
 def item_id(*parts):
@@ -66,7 +67,7 @@ def card_items(items):
     A texture used to assemble a figure, a face or a model is never a cover."""
     def rank(item):
         if item['kind'] == 'spine':
-            return {'dynamic': 0, 'front': 4, 'build': 5, 'other': 6, 'back': 7}.get(item['role'])
+            return {'dynamic': 0, 'front': 4, 'battle': 4, 'build': 5, 'other': 6, 'back': 7}.get(item['role'])
         if item['kind'] == 'portrait':
             return 2
         if item['kind'] != 'image':
@@ -118,6 +119,10 @@ def role(name):
     for prefix in ('build', 'front', 'back'):
         if name.startswith(prefix + '_'):
             return prefix
+    # Some operators have just one battle skeleton, attached to "Spine"
+    # instead of separate Front and Back objects.
+    if re.match(r'^char_\d+_[a-z0-9]+(?:_|$)', name):
+        return 'battle'
     return 'other'
 
 
@@ -191,6 +196,36 @@ def resolver(objects):
     return resolve
 
 
+def bundle_models(trees, resolve):
+    """Resolve the actual material references. A battle page and a full
+    illustration frequently have the same texture name in a skinpack."""
+    for oid, tree in trees.items():
+        skeleton = resolve(tree.get('skeletonJSON'), 'TextAsset')
+        if skeleton is None:
+            continue
+        atlases = []
+        for atlas_ref in tree.get('atlasAssets', []):
+            atlas_tree = trees.get(atlas_ref.get('m_PathID')) if atlas_ref.get('m_FileID') == 0 else None
+            atlas = resolve((atlas_tree or {}).get('atlasFile'), 'TextAsset')
+            if atlas is None:
+                continue
+            pages = []
+            for material_ref in atlas_tree.get('materials', []):
+                material = resolve(material_ref, 'Material')
+                textures = dict(material.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', [])) if material else {}
+                main = resolve(textures.get('_MainTex', {}).get('m_Texture'), 'Texture2D')
+                if main is None:
+                    continue
+                alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
+                pages.append((main, alpha))
+            atlases.append((atlas, pages))
+        name = re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', skeleton.read().m_Name, flags=re.I)
+        owner = resolve(next((value.get('m_GameObject') for value in trees.values() if value.get('skeletonDataAsset', {}).get('m_PathID') == oid), None), 'GameObject')
+        direction = owner.read().m_Name if owner is not None and owner.read().m_Name.lower() in ('front', 'back') else ''
+        label = (direction.lower() + '_' if direction else '') + name
+        yield oid, label, skeleton, atlases
+
+
 def portrait_groups(tree, resolve):
     """Current sprites use 1$1, 2$1 … in spriteGroups. Earlier portraits
     use 1, 2 …, a separate alphaTex per sprite and a single FacePos."""
@@ -199,20 +234,34 @@ def portrait_groups(tree, resolve):
         groups = [tree]
     result = []
     for group in groups:
-        bodies, faces = [], []
+        entries = []
         for entry in group.get('sprites') or []:
             sprite = resolve(entry.get('sprite'), 'Sprite')
             if not sprite:
                 continue
             alpha = resolve(entry.get('alphaTex'), 'Texture2D')
-            number = EXPRESSION.fullmatch(sprite.read().m_Name)
-            if number:
-                faces.append((int(number[1]), sprite, alpha, bool(entry.get('isWholeBody'))))
-            else:
-                bodies.append((sprite, alpha))
-        # Several older portraits have only full figures, each one a variant.
-        for body, alpha in bodies:
-            result.append((group, body, alpha, sorted(faces, key=lambda face: face[0])))
+            entries.append((sprite, alpha, bool(entry.get('isWholeBody'))))
+        if not entries:
+            continue
+        size = group.get('faceSize') or group.get('FaceSize') or {}
+        overlay = size.get('x', 0) > 0 and size.get('y', 0) > 0
+        # One sprite group is one variant. Where no face rectangle exists
+        # the other sprites replace the entire figure, even in old bundles
+        # which omit isWholeBody or leave it false on every expression.
+        body = next((part for part in entries if not part[2] and not EXPRESSION.fullmatch(part[0].read().m_Name)), entries[0])
+        faces, numbers = [], set()
+        for index, part in enumerate(entries, 1):
+            if part is body:
+                continue
+            sprite, alpha, whole = part
+            name = sprite.read().m_Name
+            match = EXPRESSION.fullmatch(name) or re.search(r'_(\d+)$', name)
+            number = int(match[1]) if match else index
+            while not number or number in numbers:
+                number += 1
+            numbers.add(number)
+            faces.append((number, sprite, alpha, whole or not overlay))
+        result.append((group, body[0], body[1], sorted(faces, key=lambda face: face[0])))
     return result
 
 
@@ -286,6 +335,19 @@ class Resource:
         picture = self.picture()
         save_png(picture, output)
         return picture.size
+
+
+def model_resources(relative, skeleton, atlases, replacements=None):
+    """Use bound Mod pixels for the matching pages; keep the remaining parts
+    from this very skeleton, including any split-alpha companion."""
+    def part(obj, alpha=None):
+        override = replacements.get(id(obj)) if replacements else None
+        if override:
+            return Resource(override.name, override.source, file=override.file, alpha=alpha)
+        return Resource(obj.read().m_Name, relative, origin='game' if replacements else 'mod', obj=obj, alpha=alpha)
+    return {'skeleton': part(skeleton),
+            'atlases': [(part(atlas), [part(main, part(alpha) if alpha else None) for main, alpha in pages])
+                        for atlas, pages in atlases]}
 
 
 def wav_length(resource):
@@ -536,13 +598,54 @@ class Contents:
             raise ValueError('Missing story portrait body')
         return self.write_portrait(out, [({}, res, None, []) for res in bodies], lambda res, _, output: res.write_png(output))
 
+    def bind_battle_pages(self, textures):
+        """Converted single-facing chibis contain the replacement texture but
+        leave the skeleton and atlas in the game. Do not guess from size or
+        name alone: the binding and the Spine material must agree."""
+        from worker import bundle_records, normalized
+        # Hundreds of ordinary illustrations have a spare mask with the same
+        # naming prefix. Only a colour page warrants opening the game bundle.
+        candidates = {res.bundle: {} for res in textures if res.bundle
+                      and res.bundle.lower().startswith(('chararts/', 'skinpack/', 'charpack/'))
+                      and EXTRA_BATTLE.fullmatch(res.name)}
+        if not candidates:
+            return textures
+        for resource in textures:
+            if resource.bundle in candidates and '__texture_' in resource.name.lower():
+                candidates[resource.bundle][normalized(resource.name)] = resource
+        consumed = set()
+        for bundle, resources in candidates.items():
+            try:
+                for relative, file in requested_bundles(self.roots, [bundle]):
+                    records, _, _, env = bundle_records(file, return_env=True)
+                    replacements = {id(r['object']): resources[normalized(r['target'])]
+                                    for r in records if normalized(r['target']) in resources}
+                    if not replacements:
+                        continue
+                    for asset in env.assets:
+                        for oid, label, skeleton, atlases in bundle_models(bundle_trees(asset.objects), resolver(asset.objects)):
+                            if role(label) != 'battle' or not atlases or any(not pages for _, pages in atlases):
+                                continue
+                            matched = [replacements[id(obj)] for _, pages in atlases for pair in pages
+                                       for obj in pair if id(obj) in replacements]
+                            if not matched:
+                                continue
+                            parts = model_resources(relative, skeleton, atlases, replacements)
+                            self.add_model(label, parts, bundle, f'bound:{relative}:{oid}', borrowed_source=matched[0].source)
+                            consumed.update(matched)
+            except Exception as error:
+                # Keep the loose pictures reachable if the original bundle is unavailable.
+                self.warnings.append({'code': 'bundleUnreadable', 'file': bundle, 'detail': str(error)[:240]})
+        self.atlas_files.update(res.source for res in consumed)
+        return [res for res in textures if res not in consumed]
+
     # Loose files: models by the names the tools give them, the rest by type.
     def add_loose(self, resources):
         skeletons, atlases, textures, others = {}, {}, [], []
         for resource in resources:
             suffix = PurePosixPath(resource.name).suffix.lower()
             stem = PurePosixPath(resource.name).stem
-            if suffix == '.skel' or (suffix == '.json' and re.match(r'^(?:(?:sp_|entry_)?dyn_|front_|back_|build_)', resource.name, re.I)):
+            if suffix == '.skel' or (suffix == '.json' and role(stem) != 'other'):
                 skeletons[key(stem)] = resource
             elif suffix == '.atlas':
                 atlases[key(stem)] = resource
@@ -550,6 +653,8 @@ class Contents:
                 textures.append(resource)
             else:
                 others.append(resource)
+        if self.roots:
+            textures = self.bind_battle_pages(textures)
         pictures, alphas = pair_alpha(textures)
         used = set()
         for name in sorted(set(skeletons) | {ATLAS.sub('', atlas) for atlas in atlases}):
@@ -592,7 +697,7 @@ class Contents:
         self.add({'id': item_id(kind, resource.source, resource.name), 'kind': kind, 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': resource.source, 'origin': resource.origin, 'alpha': resource.alpha is not None, **({'bundle': resource.bundle} if resource.bundle else {})},
                  lambda out: self.write_picture(out, resource))
 
-    def add_model(self, label, parts, bundle, identity, view=None):
+    def add_model(self, label, parts, bundle, identity, view=None, borrowed_source=None):
         """A Spine model; parts the Mod leaves out come from the game bundle it replaces, so
         without the game such a model is not listed."""
         missing = parts['skeleton'] is None or not parts['atlases'] or any(not pages for _, pages in parts['atlases'])
@@ -601,7 +706,9 @@ class Contents:
         item = {'id': item_id('spine', identity), 'kind': 'spine', 'name': label, 'category': category(label), 'role': role(label), 'subject': subject(label), 'source': (parts['skeleton'] or parts['atlases'][0][0]).source, 'origin': 'mod' if self.root else 'game'}
         if bundle:
             item['bundle'] = bundle
-        if missing:
+        if borrowed_source:
+            item['source'] = borrowed_source
+        if missing or borrowed_source:
             item['borrowed'] = True
         def make(out):
             complete = self.complete(label, parts, bundle) if missing else parts
@@ -673,36 +780,15 @@ class Contents:
             views = camera_views(objects, trees, resolve)
 
             used = set()
-            for oid, tree in trees.items():
-                skeleton = resolve(tree.get('skeletonJSON'), 'TextAsset')
-                if skeleton is None:
-                    continue
-                atlases = []
-                for atlas_ref in tree.get('atlasAssets', []):
-                    atlas_tree = trees.get(atlas_ref.get('m_PathID')) if atlas_ref.get('m_FileID') == 0 else None
-                    atlas = resolve((atlas_tree or {}).get('atlasFile'), 'TextAsset')
-                    if atlas is None:
-                        continue
-                    pages = []
-                    for material_ref in atlas_tree.get('materials', []):
-                        material = resolve(material_ref, 'Material')
-                        textures = dict(material.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', [])) if material else {}
-                        main = resolve(textures.get('_MainTex', {}).get('m_Texture'), 'Texture2D')
-                        if main is None:
-                            continue
-                        alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
-                        used.update(item.path_id for item in (main, alpha) if item is not None)
-                        pages.append(Resource(main.read().m_Name, relative, obj=main, alpha=Resource('', relative, obj=alpha) if alpha else None))
-                    atlases.append((Resource(atlas.read().m_Name, relative, obj=atlas), pages))
+            for oid, label, skeleton, atlases in bundle_models(trees, resolve):
                 if not atlases or any(not pages for _, pages in atlases):
                     self.warnings.append({'code': 'incompleteModel', 'file': relative, 'asset': skeleton.read().m_Name})
                     continue
-                name = re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', skeleton.read().m_Name, flags=re.I)
-                owner = resolve(next((value.get('m_GameObject') for value in trees.values() if value.get('skeletonDataAsset', {}).get('m_PathID') == oid), None), 'GameObject')
-                direction = owner.read().m_Name if owner is not None and owner.read().m_Name.lower() in ('front', 'back') else ''
-                label = (direction.lower() + '_' if direction else '') + name
-                used.update((skeleton.path_id, *(atlas.obj.path_id for atlas, _ in atlases)))
-                self.add_model(label, {'skeleton': Resource(skeleton.read().m_Name, relative, obj=skeleton), 'atlases': atlases}, None, f'bundle:{relative}:{oid}', views.get(skeleton.path_id))
+                used.add(skeleton.path_id)
+                for atlas, pages in atlases:
+                    used.add(atlas.path_id)
+                    used.update(obj.path_id for pair in pages for obj in pair if obj is not None)
+                self.add_model(label, model_resources(relative, skeleton, atlases), None, f'bundle:{relative}:{oid}', views.get(skeleton.path_id))
             # Pictures whose alpha is a texture of its own, paired by their materials or names.
             alphas = {}
             for obj in objects.values():
@@ -712,7 +798,10 @@ class Contents:
                     alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
                     if main is not None and alpha is not None:
                         alphas.setdefault(main.path_id, alpha)
-            named = {key(obj.read().m_Name): obj for obj in objects.values() if obj.type.name == 'Texture2D'}
+            # A consumed Spine mask must never be paired by name with a
+            # different, same-named Sprite texture.
+            named = {key(obj.read().m_Name): obj for obj in objects.values()
+                     if obj.type.name == 'Texture2D' and obj.path_id not in used}
             for name, obj in named.items():
                 bare = ALPHA.sub('', name)
                 if bare != name and bare in named:
@@ -770,11 +859,13 @@ class Contents:
         return {'image': 'image.png', 'width': width, 'height': height}
 
     def write_object_picture(self, out, obj):
-        data = obj.read()
         if obj.type.name == 'Sprite':
-            picture = data.image.convert('RGBA')
+            # UnityPy draws tight sprites from the mesh UVs (or the polygon
+            # mask for linear UVs). Restore the original frame and offset too.
+            picture = sprite_canvas(obj)
         else:
             from worker import texture_picture
+            data = obj.read()
             if data.m_Width * data.m_Height > MAX_PIXELS:
                 raise ValueError('Texture is too large')
             picture = texture_picture(data).convert('RGBA')

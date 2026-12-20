@@ -233,9 +233,63 @@ class LooseMod(unittest.TestCase):
         # Legacy single groups use plain numbers, capitalised placement fields and detached masks.
         objects[21].name = '1'
         sprites[1]['alphaTex'] = pointer(11)
-        legacy = {'sprites': sprites[:2], 'FacePos': {}, 'FaceSize': {}}
+        legacy = {'sprites': sprites[:2], 'FacePos': {}, 'FaceSize': {'x': 4, 'y': 4}}
         group, = preview.portrait_groups(legacy, preview.resolver(objects))
         self.assertEqual(group[3][0], (1, objects[21], objects[11], False))
+
+    def test_full_figure_expressions_share_one_variant_even_without_whole_body_flags(self):
+        sprites = {i: Objects.Obj(i, 'Sprite', name=f'char_001_demo_{i}') for i in [1, 2, 10]}
+        entries = [{'sprite': {'m_FileID': 0, 'm_PathID': i}, 'isWholeBody': False} for i in [1, 10, 2]]
+        group = {'sprites': entries, 'FacePos': {'x': -1, 'y': -1}, 'FaceSize': {'x': 0, 'y': 0}}
+        _, body, _, faces = preview.portrait_groups(group, preview.resolver(sprites))[0]
+        self.assertIs(body, sprites[1])
+        self.assertEqual([(number, whole) for number, _, _, whole in faces], [(2, True), (10, True)])
+        self.assertEqual(len(preview.portrait_groups({'spriteGroups': [group, group]}, preview.resolver(sprites))), 2)
+
+    def test_single_facing_chibi_uses_the_materials_bound_page_not_the_same_named_art(self):
+        from PIL import Image
+        base = Path(self.temp.name)
+        game = base / 'game'
+        directory = game / 'Arknights_Data/StreamingAssets/AB/Windows/skinpack'
+        directory.mkdir(parents=True)
+        exe = game / 'Arknights.exe'
+        exe.touch()
+        (directory / 'char_001_demo.ab').touch()
+        inputs = self.root / 'battle'
+        inputs.mkdir()
+        name = 'char_001_demo_boc#4'
+        target = 'char_001_demo__texture_' + name
+        bindings = []
+        for index, (file, color) in enumerate([(target, 'red'), (target + '[alpha]', 'gray'), ('illust_' + name, 'blue')]):
+            path = f'{index}.png'
+            Image.new('RGBA', (4, 4), color).save(inputs / path)
+            bindings.append({'file': path, 'target': file + '.png', 'bundle': 'skinpack/char_001_demo.ab'})
+        pointer = lambda oid: {'m_FileID': 0, 'm_PathID': oid}
+        objects = {
+            1: Objects.Obj(1, 'MonoBehaviour', {'skeletonJSON': pointer(2), 'atlasAssets': [pointer(3)]}),
+            2: Objects.Obj(2, 'TextAsset'),
+            3: Objects.Obj(3, 'MonoBehaviour', {'atlasFile': pointer(4), 'materials': [pointer(5)]}),
+            4: Objects.Obj(4, 'TextAsset'),
+            5: Objects.Obj(5, 'Material', {'m_SavedProperties': {'m_TexEnvs': [('_MainTex', {'m_Texture': pointer(6)}), ('_AlphaTex', {'m_Texture': pointer(7)})]}}),
+            6: Objects.Obj(6, 'Texture2D', name=name), 7: Objects.Obj(7, 'Texture2D', name=name + '[alpha]'),
+            8: Objects.Obj(8, 'Texture2D', name=name),
+        }
+        objects[2].read = lambda: SimpleNamespace(m_Name=name + '.skel', m_Script=skeleton())
+        objects[4].read = lambda: SimpleNamespace(m_Name=name + '.atlas', m_Script='\npage.png\nsize: 4,4\nbody\n  rotate: false\n  xy: 0, 0\n  size: 4, 4\n')
+        records = [{'target': item['target'], 'object': objects[6+i]} for i, item in enumerate(bindings)]
+        env = SimpleNamespace(assets=[SimpleNamespace(objects=objects)])
+        request = {'source': str(inputs), 'gamePath': str(exe), 'bindings': bindings}
+        with patch('worker.bundle_records', return_value=(records, [], [], env)):
+            contents = preview.Contents(request)
+        model, art = contents.items
+        self.assertEqual((model['role'], model['subject'], model['borrowed']), ('battle', name, True))
+        self.assertEqual((art['category'], art['subject']), ('illustration', name))
+        self.assertEqual(contents.atlas_files, {'0.png', '1.png'})
+        result = preview.extract(dict(request, output=str(self.output), items=[model['id'], art['id']]), contents)['results']
+        self.assertEqual(result[model['id']]['origins'], {'skeleton': 'game', 'atlas': 'game', 'pages': ['mod']})
+        with Image.open(self.output / model['id'] / 'page1.png') as page:
+            self.assertEqual(page.getpixel((0, 0)), (255, 0, 0, 128))
+        self.assertEqual((self.output / art['id'] / 'image.png').read_bytes(), (inputs / '2.png').read_bytes())
 
     def test_requests_outside_the_listing_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'Invalid preview selection'):
