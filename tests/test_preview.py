@@ -44,6 +44,12 @@ def skeleton(version='3.8.99', tail=b''):
 
 
 class SpineFiles(unittest.TestCase):
+    def test_key_time_survives_a_model_json_round_trip(self):
+        # 2/30 seconds falls exactly on the boundary of an attack timeline.
+        data = struct.pack('>f', 2 / 30)
+        value = json.loads(json.dumps(spine.Reader(data).float()))
+        self.assertEqual(struct.pack('>f', value), data)
+
     def test_binary_skeleton_reads_as_spine_json(self):
         data = spine.read_skeleton(skeleton())
         self.assertEqual(data['skeleton']['spine'], '3.8.99')

@@ -1058,7 +1058,7 @@ class Contents:
                 regions.append({**region, 'page': region['page'] + base})
         sources = {'skeleton': parts['skeleton'].origin, 'atlas': parts['atlases'][0][0].origin}
         (out / 'model.json').write_text(json.dumps({'skeleton': skeleton, 'role': model_role, 'atlas': {'pages': pages, 'regions': regions}, 'origins': sources, **({'view': view} if view else {})}, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
-        return {'model': 'model.json', 'pages': [page['image'] for page in pages], 'origins': {**sources, 'pages': sorted({page['origin'] for page in pages})}, **({'view': view} if view else {})}
+        return {'model': 'model.json', 'modelVersion': 2, 'pages': [page['image'] for page in pages], 'origins': {**sources, 'pages': sorted({page['origin'] for page in pages})}, **({'view': view} if view else {})}
 
     def write_audio(self, out, data, suffix):
         name = 'audio' + suffix

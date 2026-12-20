@@ -6,6 +6,7 @@ format, not from a Spine runtime. Every count is checked against what is left
 of the input: the files come from Mods.
 """
 import json
+import math
 import re
 import struct
 
@@ -49,8 +50,9 @@ class Reader:
 
     def float(self):
         value = struct.unpack('>f', self.take(4))[0]
-        # Six significant digits keep a float32 exactly enough and the output small.
-        return float(f'{value:.6g}') if value == value and value not in (float('inf'), float('-inf')) else 0.0
+        # A rounded time can move a stepped key to the next rendered frame.
+        # Preserve the float32 exactly through the renderer's JSON decoder.
+        return value if math.isfinite(value) else 0.0
 
     def varint(self, positive=True):
         result = 0
