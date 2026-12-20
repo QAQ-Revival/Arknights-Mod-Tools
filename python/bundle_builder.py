@@ -20,6 +20,8 @@ from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, c
 MAX_BUNDLES = 4096
 PARTIAL_INDEX = 'bundle-index.partial.jsonl'
 TARGET_INDEX = 'bundle-targets.json'
+# 2: a chibi with one skeleton for both sides has its model among the targets.
+TARGET_SCHEMA = 2
 
 
 def digest(file):
@@ -81,7 +83,7 @@ def read_targets(directory):
     matches would miss new or ambiguous bindings on the next build."""
     try:
         data = json.loads(checked_file(Path(directory), TARGET_INDEX).read_text(encoding='utf-8'))
-        if data.get('schemaVersion') == 1 and isinstance(data.get('bundles'), dict):
+        if data.get('schemaVersion') == TARGET_SCHEMA and isinstance(data.get('bundles'), dict):
             return data['bundles']
     except (OSError, ValueError, AttributeError):
         pass
@@ -430,7 +432,7 @@ def _build(request, hashes):
                     shutil.copyfile(file, temporary)
             return write
         if in_place and scanned_targets and scanned_targets != previous_targets:
-            index = json.dumps({'schemaVersion': 1, 'bundles': scanned_targets}, ensure_ascii=False)
+            index = json.dumps({'schemaVersion': TARGET_SCHEMA, 'bundles': scanned_targets}, ensure_ascii=False)
             place(stage / TARGET_INDEX, lambda temporary: temporary.write_text(index, encoding='utf-8'))
         for index, (entry, file) in enumerate(reused):
             if in_place and index % 64 == 0:

@@ -133,6 +133,9 @@ def bundle_records(file, return_env=False, aliases=()):
                     pointer = texture.get('m_Texture', {})
                     if pointer.get('m_FileID') == 0:
                         material_refs.setdefault(pointer.get('m_PathID'), set()).add(str(material.get('m_Name', '')) + '/' + prop)
+        # Such a chibi used to be converted as its pages alone, under a texture's name. The pages
+        # keep that name beside the model's, so the Mods converted then stay bound.
+        earlier_pages = set()
         skeleton_names = {}
         for tree in trees.values():
             pointer = tree.get('skeletonJSON', {})
@@ -191,6 +194,7 @@ def bundle_records(file, return_env=False, aliases=()):
             if not skeleton or skeleton.type.name != "TextAsset":
                 continue
             skeleton_id = next((oid for oid, value in trees.items() if value is tree), None)
+            single = False
             base = re.sub(r"\.(skel|json)(?:\.txt)?$", "", skeleton.read().m_Name, flags=re.I)
             directions = set()
             for component in trees.values():
@@ -208,6 +212,21 @@ def bundle_records(file, return_env=False, aliases=()):
                     owners = contexts.get(skeleton.path_id, set())
                     if len(owners) == 1:
                         key = next(iter(owners))
+            elif not directions and CHARACTER.match(base) and len(contexts.get(skeleton.path_id, ())) == 1:
+                # A chibi on a plain "Spine" object. Its prefab says what it is: an outfit's base
+                # chibi (build_..., where the skeleton itself is named without the prefix), or a
+                # battle chibi with one skeleton for both sides, which stands where the front one does.
+                owner = next(iter(contexts[skeleton.path_id]))
+                if owner.lower().startswith("build_") and CHARACTER.match(owner[6:]):
+                    key = owner
+                elif owner.lower() == "defaultskin":
+                    key = "front_" + base
+                elif CHARACTER.match(owner):
+                    key = "front_" + owner
+                else:
+                    skipped.append({"code": "ambiguousSpine", "file": file.name, "asset": base})
+                    continue
+                single = True
             else:
                 skipped.append({"code": "ambiguousSpine", "file": file.name, "asset": base})
                 continue
@@ -243,9 +262,11 @@ def bundle_records(file, return_env=False, aliases=()):
                 continue
             for item in group:
                 add(*item)
+                if single and item[2] == "texture":
+                    earlier_pages.add(id(item[0]))
         # Dynamic packages also contain independent effect textures. Keep them
         # explicitly scoped to their bundle, rather than matching global names.
-        used = {id(record['object']) for record in records[first_record:]}
+        used = {id(record['object']) for record in records[first_record:]} - earlier_pages
         textures_by_name = {}
         for obj in objects.values():
             if obj.type.name == 'Texture2D' and id(obj) not in used:
@@ -266,6 +287,8 @@ def bundle_records(file, return_env=False, aliases=()):
                 label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', obj.read().m_Name).rstrip('. ')
                 suffix = '__binding_' + signature if len(same_name) > 1 else ''
                 add(obj, naming + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
+                if id(obj) in earlier_pages:
+                    records[-1]['earlierName'] = True
     unique = {}
     ambiguous = set()
     for record in records:
@@ -445,6 +468,8 @@ def run(request, *, payload_sink=None):
     if bundles:
         for bundle in bundles:
             records, skipped, targets = bundle_records(bundle)
+            # A conversion writes a page once, under its model's name.
+            records = [record for record in records if not record.get('earlierName')]
             warnings.extend(skipped)
             for record in records:
                 record['source'] = bundle.relative_to(root).as_posix()
