@@ -1054,6 +1054,7 @@ def index(request, contents=None):
 
 def extract(request, contents=None):
     """Writes each requested item into output/<id>; a finished one is never rewritten."""
+    from bundle_builder import unhindered
     output = Path(request['output']).resolve()
     if request.get('source'):
         root = Path(request['source']).resolve(strict=True)
@@ -1087,6 +1088,8 @@ def extract(request, contents=None):
         (partial / 'result.json').write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
         if target.exists():
             shutil.rmtree(target)
-        os.replace(partial, target)
+        # A short-lived Windows reader can block the final directory rename.
+        # Retry the rename only, keeping the already decoded files.
+        unhindered(lambda: os.replace(partial, target))
         results[value] = result
     return {'success': True, 'results': results, 'warnings': contents.warnings}

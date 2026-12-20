@@ -291,6 +291,22 @@ class LooseMod(unittest.TestCase):
             self.assertEqual(page.getpixel((0, 0)), (255, 0, 0, 128))
         self.assertEqual((self.output / art['id'] / 'image.png').read_bytes(), (inputs / '2.png').read_bytes())
 
+    def test_a_busy_preview_directory_retries_publication_without_decoding_twice(self):
+        request = {'source': str(self.root), 'output': str(self.output)}
+        contents = preview.Contents(request)
+        item = next(entry['id'] for entry in contents.items if entry['kind'] == 'image')
+        replace = os.replace
+        def publish(source, target):
+            if rename.call_count == 1:
+                raise PermissionError('busy')
+            return replace(source, target)
+        with patch('preview.os.replace', side_effect=publish) as rename, patch('time.sleep'), \
+                patch.object(contents, 'write_picture', wraps=contents.write_picture) as decode:
+            preview.extract(dict(request, items=[item]), contents)
+        self.assertEqual(rename.call_count, 2)
+        decode.assert_called_once()
+        self.assertTrue((self.output / item / 'image.png').is_file())
+
     def test_requests_outside_the_listing_are_refused(self):
         with self.assertRaisesRegex(ValueError, 'Invalid preview selection'):
             preview.extract({'source': str(self.root), 'output': str(self.output), 'items': ['../x']})
