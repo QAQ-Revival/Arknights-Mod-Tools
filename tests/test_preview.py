@@ -44,6 +44,13 @@ def skeleton(version='3.8.99', tail=b''):
 
 
 class SpineFiles(unittest.TestCase):
+    def test_string_can_end_at_the_last_byte_of_an_event_timeline(self):
+        self.assertEqual(spine.Reader(b'\x04end').string(), 'end')
+        self.assertEqual(spine.Reader(b'\x01').string(), '')
+        self.assertIsNone(spine.Reader(b'\x00').string())
+        with self.assertRaises(ValueError):
+            spine.Reader(b'\x04en').string()
+
     def test_key_time_survives_a_model_json_round_trip(self):
         # 2/30 seconds falls exactly on the boundary of an attack timeline.
         data = struct.pack('>f', 2 / 30)

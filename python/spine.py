@@ -73,7 +73,9 @@ class Reader:
         return value
 
     def string(self):
-        size = self.count()
+        # The prefix includes one extra unit to distinguish null from an
+        # empty string. Only the payload needs to fit before end-of-file.
+        size = self.varint()
         if size == 0:
             return None
         return self.take(size - 1).decode('utf-8', 'replace')
