@@ -618,6 +618,10 @@ def serve():
         sys.stdout.buffer.flush()
 
 
+if __name__ == "__main__":
+    # A large build makes bundles in processes of its own: they start as this program does.
+    import multiprocessing
+    multiprocessing.freeze_support()
 if __name__ == "__main__" and "--serve" in sys.argv:
     serve()
 elif __name__ == "__main__":

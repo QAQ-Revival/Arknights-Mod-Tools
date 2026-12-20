@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import time
+from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -48,6 +49,151 @@ def unhindered(action):
             if attempt == 7:
                 raise
             time.sleep(0.05 * (attempt + 1))
+
+
+def place(target, write):
+    """A file appears under its name complete, or not at all."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + '.new')
+    temporary.unlink(missing_ok=True)
+    write(temporary)
+    unhindered(lambda: os.replace(temporary, target))
+
+
+# A library build makes each bundle on its own, so several are made at once, each in a process of
+# its own: parsing and writing a bundle is Python work that one process does on one core. A patch
+# for the running game, of a few bundles, is made in the worker itself, which saves the start-up.
+PARALLEL_FROM = 8
+
+
+def build_workers(request, count):
+    wanted = request.get('buildWorkers')
+    if isinstance(wanted, int) and wanted >= 1:
+        return min(wanted, count, 16)
+    if count < PARALLEL_FROM:
+        return 1
+    # Half the logical processors leaves the machine responsive; each process holds one bundle.
+    return max(1, min(count, (os.cpu_count() or 2) // 2, 8))
+
+
+class Pool:
+    """The processes a build shares between reading the originals and making the bundles,
+    started when the first batch large enough for them comes."""
+    def __init__(self, request):
+        self.request, self.executor = request, None
+
+    def run(self, function, tasks, progress=None):
+        """Results in the order of the tasks. `progress(done, index, result)` hears of each as it
+        comes, in the order they finish. The first error stops the rest."""
+        workers = build_workers(self.request, len(tasks))
+        results = [None] * len(tasks)
+        if workers == 1:
+            for index, task in enumerate(tasks):
+                results[index] = function(task)
+                if progress:
+                    progress(index + 1, index, results[index])
+            return results
+        if self.executor is None:
+            self.executor = ProcessPoolExecutor(max_workers=build_workers(self.request, MAX_BUNDLES), initializer=_child_started)
+        pending = {self.executor.submit(function, task): index for index, task in enumerate(tasks)}
+        try:
+            while pending:
+                complete, _ = wait(pending, return_when=FIRST_EXCEPTION)
+                for future in complete:
+                    index = pending.pop(future)
+                    results[index] = future.result()
+                    if progress:
+                        progress(len(tasks) - len(pending), index, results[index])
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            raise
+        return results
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+
+
+def target_names(task):
+    """The names of every object of an original a Mod file can replace."""
+    relative, original, aliases = task
+    records, _, _ = bundle_records(Path(original), **({'aliases': aliases} if aliases else {}))
+    return [record['target'] for record in records]
+
+
+def _child_started():
+    # The worker's stdout carries its answer to the manager and nothing else.
+    sys.stdout = sys.stderr
+
+
+def build_one(task):
+    """Make one bundle from its original and the files that replace objects in it, write it into
+    the build, and return its index entry. Runs in a process of its own in a large build."""
+    relative, original, source = task['relative'], Path(task['original']), Path(task['source'])
+    approved_pairs, file_hashes = task['approvedPairs'], task['fileHashes']
+    targets = [(target, Path(file)) for target, file in task['targets']]
+    aliases = [(stem, paths) for stem, paths in task['aliases']]
+    records, _, platforms, env = bundle_records(original, return_env=True, **({'aliases': aliases} if aliases else {}))
+    by_target = {record['target']: record for record in records}
+    selected = [(by_target[target], file) for target, file in targets]
+    if any(platform not in (5, 19) for platform in platforms):
+        raise ValueError("The selected game has non-Windows bundle resources")
+    before_ids = sorted((obj.path_id, obj.type.name) for obj in env.objects)
+    identity = lambda obj: (obj.assets_file.name, obj.path_id)
+    selected_ids = {identity(record['object']) for record, _ in selected}
+    preserved = {identity(obj): hashlib.sha256(obj.get_raw_data()).digest() for obj in env.objects if identity(obj) not in selected_ids}
+    changed = []
+    written = {}
+    for record, file in selected:
+        oid = identity(record['object'])
+        file_hash = file_hashes[str(file)]
+        if oid in written:
+            previous_file, previous_hash = written[oid]
+            pair = tuple(sorted(((previous_file, previous_hash), (file.relative_to(source).as_posix(), file_hash))))
+            if previous_hash != file_hash and pair not in approved_pairs:
+                raise ValueError('Conflicting modifications to the same PC object: ' + relative + ' / ' + record['target'])
+            if previous_hash == file_hash:
+                continue
+        written[oid] = (file.relative_to(source).as_posix(), file_hash)
+        data = record["object"].read()
+        if record["kind"] == "texture":
+            with Image.open(file) as image:
+                if image.width * image.height > 64 * 1024 * 1024:
+                    raise ValueError("Texture is too large")
+                data.set_image(image.convert("RGBA"), target_format=TextureFormat.RGBA32)
+        elif record["kind"] == "spine":
+            data.m_Script = file.read_bytes().decode("utf-8", "surrogateescape")
+        else:
+            raise ValueError("Unsupported resource binding")
+        data.save()
+        changed.append(record["target"])
+    if len(env.files) != 1:
+        raise ValueError("Unexpected bundle root layout")
+    encoded = next(iter(env.files.values())).save(packer="lz4")
+    # Reparse every generated package and preserve the PC object graph.
+    checked = UnityPy.load(encoded)
+    if sorted((obj.path_id, obj.type.name) for obj in checked.objects) != before_ids:
+        raise ValueError("Generated bundle object identity changed")
+    if sorted({int(asset.target_platform) for asset in checked.assets}) != platforms:
+        raise ValueError("Generated bundle platform changed")
+    checked_objects = {identity(obj): obj for obj in checked.objects}
+    for oid, expected in preserved.items():
+        if hashlib.sha256(checked_objects[oid].get_raw_data()).digest() != expected:
+            raise ValueError("An unrelated PC object changed during serialization")
+    for record, file in selected:
+        actual = checked_objects[identity(record["object"])].read()
+        if record["kind"] == "texture":
+            with Image.open(file) as expected:
+                if actual.image.convert("RGBA").tobytes() != expected.convert("RGBA").tobytes():
+                    raise ValueError("Texture pixel round-trip check failed")
+        elif actual.m_Script.encode("utf-8", "surrogateescape") != file.read_bytes():
+            raise ValueError("Spine byte round-trip check failed")
+    replacement = 'bundles/' + relative
+    place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
+    return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
+            "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
 def read_cache(directories):
@@ -146,18 +292,21 @@ def build_bundles(request):
     hashes = FileHashes(request.get('hashStore'))
     dry_run = request.get('dryRun') is True
     scoped = request.get('scopeSources') is not None or request.get('scopeSource') is not None
+    pool = Pool(request)
     try:
-        result = _build(request, hashes)
+        result = _build(request, hashes, pool)
     except BaseException:
         if not dry_run:
             hashes.save(only_used=False)  # What a failed build read is still true of those files.
         raise
+    finally:
+        pool.close()
     if not dry_run:
         hashes.save(only_used=not scoped)
     return {**result, 'filesRead': hashes.read}
 
 
-def _build(request, hashes):
+def _build(request, hashes, pool):
     source = Path(request["source"]).resolve(strict=True)
     roots = game_roots(request.get("gamePath"))
     if not roots:
@@ -307,6 +456,7 @@ def _build(request, hashes):
         if len(affected) > MAX_BUNDLES:
             raise ValueError('Too many bundles in a single patch')
 
+    names_read = {}
     def plan(resources):
         """Which bundles to rebuild, reuse or remove for these resources, and
         the bundle records each resource matched."""
@@ -329,6 +479,7 @@ def _build(request, hashes):
         matches = {item['file']: [] for item in resources if not scoped or (item['bundle'] and item['bundle'].casefold() in affected)}
         removed = []
         selected_originals = current_bundles(roots, set() if scoped or (resources and fully_bound) else ids, requested)
+        queued = []
         if len(selected_originals) > MAX_BUNDLES:
             raise ValueError('Too many bundles in a single preparation')
         if scoped and affected.difference(relative.casefold() for relative, _ in selected_originals):
@@ -366,8 +517,22 @@ def _build(request, hashes):
                 if scoped and not items:
                     removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
                     continue
-                records, _, _ = records_of(relative, original)
-                selected, _ = select_inputs(relative, (record['target'] for record in records))
+                queued.append((relative, original, before_hash))
+                continue
+            if selected:
+                loaded.append((relative, original, before_hash, selected))
+            elif scoped:
+                removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
+        # Each original that must be made again is read for the names of its objects, several at once.
+        unread = [(relative, str(original), aliases.get(relative.casefold(), [])) for relative, original, before_hash in queued if (relative, before_hash) not in names_read]
+        if unread:
+            def progress(done, *_):
+                if not scoped:
+                    report('scan', len(selected_originals) - len(unread) + done, len(selected_originals))
+            for (relative, _, _), names in zip(unread, pool.run(target_names, unread, progress)):
+                names_read[relative, next(before_hash for name, _, before_hash in queued if name == relative)] = names
+        for relative, original, before_hash in queued:
+            selected, _ = select_inputs(relative, names_read[relative, before_hash])
             if selected:
                 loaded.append((relative, original, before_hash, selected))
             elif scoped:
@@ -417,13 +582,6 @@ def _build(request, hashes):
             if partial and not listed:
                 partial.write(json.dumps(entry, ensure_ascii=False) + '\n')
                 partial.flush()
-        def place(target, write):
-            """A file appears under its name complete, or not at all."""
-            target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_name(target.name + '.new')
-            temporary.unlink(missing_ok=True)
-            write(temporary)
-            unhindered(lambda: os.replace(temporary, target))
         def take(file):
             def write(temporary):
                 try:
@@ -442,71 +600,27 @@ def _build(request, hashes):
             if file != target:
                 place(target, take(file))
             finished(entry, listed=file == target)
-        for index, (relative, original, before_hash, targets) in enumerate(loaded):
-            if in_place:
-                report('build', index, len(loaded))
+        tasks = []
+        for relative, original, before_hash, targets in loaded:
             if hash_file(original) != before_hash:
                 raise ValueError('Game resources changed during preparation')
-            records, _, platforms, env = records_of(relative, original, return_env=True)
-            by_target = {record['target']: record for record in records}
-            selected = [(by_target[target], file) for target, file in targets]
-            if any(platform not in (5, 19) for platform in platforms):
-                raise ValueError("The selected game has non-Windows bundle resources")
-            before_ids = sorted((obj.path_id, obj.type.name) for obj in env.objects)
-            identity = lambda obj: (obj.assets_file.name, obj.path_id)
-            selected_ids = {identity(record['object']) for record, _ in selected}
-            preserved = {identity(obj): hashlib.sha256(obj.get_raw_data()).digest() for obj in env.objects if identity(obj) not in selected_ids}
-            changed = []
-            written = {}
-            for record, file in selected:
-                oid = identity(record['object'])
-                file_hash = hash_resource(file)
-                if oid in written:
-                    previous_file, previous_hash = written[oid]
-                    pair = tuple(sorted(((previous_file, previous_hash), (file.relative_to(source).as_posix(), file_hash))))
-                    if previous_hash != file_hash and pair not in approved_pairs:
-                        raise ValueError('Conflicting modifications to the same PC object: ' + relative + ' / ' + record['target'])
-                    if previous_hash == file_hash:
-                        continue
-                written[oid] = (file.relative_to(source).as_posix(), file_hash)
-                data = record["object"].read()
-                if record["kind"] == "texture":
-                    with Image.open(file) as image:
-                        if image.width * image.height > 64 * 1024 * 1024:
-                            raise ValueError("Texture is too large")
-                        data.set_image(image.convert("RGBA"), target_format=TextureFormat.RGBA32)
-                elif record["kind"] == "spine":
-                    data.m_Script = file.read_bytes().decode("utf-8", "surrogateescape")
-                else:
-                    raise ValueError("Unsupported resource binding")
-                data.save()
-                changed.append(record["target"])
-            if len(env.files) != 1:
-                raise ValueError("Unexpected bundle root layout")
-            encoded = next(iter(env.files.values())).save(packer="lz4")
-            # Reparse every generated package and preserve the PC object graph.
-            checked = UnityPy.load(encoded)
-            if sorted((obj.path_id, obj.type.name) for obj in checked.objects) != before_ids:
-                raise ValueError("Generated bundle object identity changed")
-            if sorted({int(asset.target_platform) for asset in checked.assets}) != platforms:
-                raise ValueError("Generated bundle platform changed")
-            checked_objects = {identity(obj): obj for obj in checked.objects}
-            for oid, expected in preserved.items():
-                if hashlib.sha256(checked_objects[oid].get_raw_data()).digest() != expected:
-                    raise ValueError("An unrelated PC object changed during serialization")
-            for record, file in selected:
-                actual = checked_objects[identity(record["object"])].read()
-                if record["kind"] == "texture":
-                    with Image.open(file) as expected:
-                        if actual.image.convert("RGBA").tobytes() != expected.convert("RGBA").tobytes():
-                            raise ValueError("Texture pixel round-trip check failed")
-                elif actual.m_Script.encode("utf-8", "surrogateescape") != file.read_bytes():
-                    raise ValueError("Spine byte round-trip check failed")
-            if hash_file(original) != before_hash:
+            tasks.append({'relative': relative, 'original': str(original), 'beforeHash': before_hash, 'source': str(source), 'stage': str(stage),
+                          'sourcePath': original.relative_to(game.parent).as_posix(), 'targets': [(target, str(file)) for target, file in targets],
+                          'fileHashes': {str(file): hash_resource(file) for _, file in targets}, 'approvedPairs': approved_pairs,
+                          'aliases': aliases.get(relative.casefold(), []), 'inputFingerprint': fingerprints[relative][0], 'assets': remembered_assets(relative)})
+        if in_place and tasks:
+            report('build', 0, len(tasks))
+        def made(done, index, entry):
+            # The game must not have changed under the build; its stamp tells without reading it again.
+            if hash_file(Path(tasks[index]['original'])) != tasks[index]['beforeHash']:
                 raise ValueError("Game resources changed during preparation")
-            replacement = 'bundles/' + relative
-            place(stage / replacement, lambda temporary: temporary.write_bytes(encoded))
-            finished({"source": original.relative_to(game.parent).as_posix(), "replacement": replacement, "sourceSha256": before_hash, "replacementSha256": hashlib.sha256(encoded).hexdigest(), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}), "inputFingerprint": fingerprints[relative][0], "assets": remembered_assets(relative)})
+            # Listed at once: a build that is stopped is continued from what it finished.
+            finished(entry)
+            if in_place:
+                report('build', done, len(tasks))
+        built = pool.run(build_one, tasks, made)
+        # The index lists the bundles in the order of the build, whichever finished first.
+        bundles[len(bundles) - len(built):] = built
         lines = ["QAQR-ARKNIGHTS-PATCH\t1" if scoped else "QAQR-ARKNIGHTS-BUNDLES\t1", "GAME\t" + str(game)]
         for bundle in bundles:
             fields = ["BUNDLE", bundle["source"], bundle["replacement"], bundle["sourceSha256"], bundle["replacementSha256"]]
