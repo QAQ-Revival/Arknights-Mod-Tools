@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 import fsb5
 import spine
 from texture_pairs import ART_MASK, scaled, use_mask
+from pc_layout import bundle_assets
 from pc_layout import CHARACTER, _current_file, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
 
 MAX_LOOSE = 256 * 1024 * 1024
@@ -505,6 +506,7 @@ class Contents:
         self.atlas_files = set()
         self.titles = None
         self.bundles = []
+        self.linked_effects = request.get('linkedEffects') is True
         characters = request.get('gameCharacters')
         if characters is not None:
             # An operator's own resources in the game, read only.
@@ -894,6 +896,11 @@ class Contents:
         for asset in env.assets:
             objects = asset.objects
             trees = bundle_trees(objects)
+            if self.linked_effects and self.roots and not any(obj.type.name in ('Texture2D', 'Sprite', 'TextAsset') for obj in objects.values()):
+                effects = {pair['toEffect'].casefold() for tree in trees.values()
+                           for pair in (tree.get('_replaceEffectPairs') or []) if isinstance(pair, dict) and pair.get('toEffect')}
+                if effects:
+                    self.add_effects(relative, effects)
             resolve = resolver(objects)
             views = camera_views(objects, trees, resolve)
 
@@ -951,6 +958,49 @@ class Contents:
                     self.add(entry, lambda out, obj=obj: self.write_text(out, Resource('', relative, obj=obj).data()))
                 else:
                     self.add(entry, lambda out, obj=obj: self.write_clip(out, obj))
+
+    def add_effects(self, relative, effects):
+        """Some summon skins only redirect a particle effect. Restrict preview
+        to the named prefab's own preload slice in the shared game bundle."""
+        import UnityPy
+        from worker import MAX_BUNDLE
+        paths = {'dyn/battle/prefabs/effects/' + name + '.prefab' for name in effects}
+        for _, (bundle, assets) in (bundle_assets(self.roots) or {}).items():
+            if not any(name.casefold() in paths for name in assets):
+                continue
+            file = next((f for r in self.roots if (f := _current_file(r, bundle))), None)
+            if not file or file.stat().st_size > MAX_BUNDLE:
+                continue
+            for asset in UnityPy.load(file.read_bytes()).assets:
+                resolve = resolver(asset.objects)
+                for obj in asset.objects.values():
+                    if obj.type.name != 'AssetBundle':
+                        continue
+                    ab = obj.read()
+                    for path, info in ab.m_Container:
+                        if path.casefold() not in paths:
+                            continue
+                        local = [asset.objects.get(p.m_PathID) for p in ab.m_PreloadTable[info.preloadIndex:info.preloadIndex + info.preloadSize]
+                                 if p.m_FileID == 0]
+                        primary = set()
+                        for entry in local:
+                            if entry and entry.type.name == 'Material':
+                                props = entry.read_typetree().get('m_SavedProperties', {})
+                                main = dict(props.get('m_TexEnvs', [])).get('_MainTex', {})
+                                image = resolve(main.get('m_Texture'), 'Texture2D')
+                                if image:
+                                    primary.add(image.path_id)
+                        for texture in local:
+                            if not texture or texture.type.name != 'Texture2D':
+                                continue
+                            if primary and texture.path_id not in primary:
+                                continue
+                            name = texture.read().m_Name
+                            if ALPHA.search(name):
+                                continue
+                            self.add({'id': item_id('effect', bundle, texture.path_id), 'kind': 'image', 'category': 'effect',
+                                      'name': name, 'source': relative, 'effectBundle': bundle, 'origin': 'game'},
+                                     lambda out, texture=texture: self.write_object_picture(out, texture))
 
     def write_picture(self, out, resource):
         width, height = resource.write_png(out / 'image.png')
