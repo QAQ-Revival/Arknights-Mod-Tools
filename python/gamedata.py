@@ -195,7 +195,88 @@ def _resource_names(roots):
             for clip in filter(None, (fb.string(entry, 0), fb.string(entry, 1))):
                 put('music', clip, title)
                 put('music', re.sub(r'_(?:intro|loop)$', '', clip, flags=re.I), title)
+    _catalogue_labels(list(roots), names)
     return names
+
+
+def _catalogue_labels(roots, names):
+    """Join identifiers in manifests to the live tables. No Unity AB scans."""
+    stages, activities, furniture, skins = {}, {}, {}, {}
+    def table(name):
+        data = table_bytes(roots, name)
+        return FlatBuffer(data[128:]) if data else None
+
+    def entries(fb, root, slot):
+        for pair in fb.vector(root, slot):
+            key, value = fb.string(pair, 0), fb.table(pair, 1)
+            if key and value:
+                yield key.casefold(), value
+
+    # StageData: levelId, code, name. Several difficulty variants can use the same scene.
+    if fb := table('stage_table'):
+        for key, row in entries(fb, fb.u32(0), 0):
+            level = fb.string(row, 6)
+            title = ' · '.join(filter(None, (fb.string(row, 8), fb.string(row, 9))))
+            if level and title:
+                stages.setdefault(level.casefold().removesuffix('.json'), title)
+                stages.setdefault(key, title)
+    if fb := table('activity_table'):
+        for key, row in entries(fb, fb.u32(0), 0):
+            activities[key] = fb.string(row, 3)
+    if fb := table('building_data'):
+        custom = fb.table(fb.u32(0), 64)
+        for slot, field in [(0, 2), (1, 3), (2, 2)] if custom else []:
+            for key, row in entries(fb, custom, slot):
+                furniture[key] = fb.string(row, field)
+    if fb := table('skin_table'):
+        for key, row in entries(fb, fb.u32(0), 0):
+            display = fb.table(row, 19)
+            label = fb.string(display, 0) if display else None
+            if label:
+                skins[key.replace('@', '_')] = label
+
+    operators = names['operators']
+    by_code = {}
+    for key, op in operators.items():
+        code = key.split('_')[-1]
+        by_code[code] = op['name'] if code not in by_code else None
+    lookup = {**furniture, **names['tokens'], **names['enemies']}
+    labels, members = {}, {}
+    for key, (_, assets) in (bundle_assets(roots) or {}).items():
+        if not key.endswith('.ab'):
+            continue
+        path = key[:-3]
+        stem = path.rsplit('/', 1)[-1].removeprefix('[uc]')
+        if key.startswith('scenes/'):
+            scene = path.removeprefix('scenes/').removesuffix('/lightingdata').rsplit('/', 1)[0]
+            title = stages.get(scene)
+            if title:
+                labels[key] = title
+            continue
+        title = lookup.get(stem) or stages.get(stem) or activities.get(stem)
+        owner = re.match(r'char_\d+_[a-z0-9]+', stem)
+        if owner and owner[0] in operators:
+            title = ' · '.join(filter(None, (operators[owner[0]]['name'], skins.get(stem))))
+        if key.startswith('battle/prefabs/effects/'):
+            title = title or by_code.get(stem)
+        if key.startswith('arts/shop/furngroup/'):
+            title = title or furniture.get('furni_set_' + re.sub(r'_\d{4}$', '', stem))
+        if key.startswith('building/diy/'):
+            title = title or furniture.get(stem.replace('furni_', 'furni_set_', 1))
+        if key.startswith(('battle/', 'pkgrps/', 'building/', 'arts/maps/', 'chararts/', 'skinpack/', 'npcpack/')):
+            files = (p.rsplit('/', 1)[-1].rsplit('.', 1)[0].casefold() for p in assets)
+            ids = (re.sub(r'^(?:front|back|build)_', '', name) for name in files)
+            matches = list(dict.fromkeys(lookup[name] for name in ids if lookup.get(name)))
+            if matches:
+                title = title or '、'.join(matches[:2]) + ('…' if len(matches) > 2 else '')
+                if len(matches) > 1:
+                    members[key] = matches
+        if title:
+            labels[key] = title
+    if labels:
+        names['bundles'] = labels
+    if members:
+        names['members'] = members
 
 
 def resource_names(roots):
