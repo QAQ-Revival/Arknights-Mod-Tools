@@ -318,6 +318,74 @@ class Objects:
             return type('D', (), {'m_Name': self.name})
 
 
+class PictureMasks(unittest.TestCase):
+    @staticmethod
+    def texture(oid, name, size):
+        obj = Objects.Obj(oid, 'Texture2D')
+        obj.read = lambda: SimpleNamespace(m_Name=name, m_Width=size[0], m_Height=size[1])
+        return obj
+
+    @staticmethod
+    def link(oid, main, mask=None, kind='Material'):
+        pointer = lambda value: {'m_FileID': 0, 'm_PathID': value or 0}
+        if kind == 'Sprite':
+            return Objects.Obj(oid, kind, {'m_RD': {'texture': pointer(main), 'alphaTexture': pointer(mask)}})
+        env = [('_MainTex', {'m_Texture': pointer(main)}), ('_AlphaTex', {'m_Texture': pointer(mask)})]
+        return Objects.Obj(oid, kind, {'m_SavedProperties': {'m_TexEnvs': env}})
+
+    def check_pairs(self, entries, expected, excluded=()):
+        for order in (entries, reversed(entries)):
+            objects = {obj.path_id: obj for obj in order}
+            pairs, _ = preview.bundle_picture_pairs(objects, preview.resolver(objects), set(excluded))
+            self.assertEqual({main: mask.path_id for main, mask in pairs.items()}, expected)
+
+    def test_material_bindings_survive_missing_spine_metadata_and_different_sizes(self):
+        # Same-named battle and illustration textures. Only the Sprite represents
+        # the picture, even when the skeleton isn't available to claim its pages.
+        entries = [self.texture(1, 'char_skin', (2100, 2100)), self.link(2, 1, kind='Sprite'),
+                   self.texture(3, 'char_skin', (512, 512)), self.texture(4, 'char_skin[alpha]', (512, 512)),
+                   self.link(5, 3, 4)]
+        self.check_pairs(entries, {})
+        self.check_pairs(entries + [self.texture(6, 'char_skin[alpha]', (1024, 1024)), self.link(7, 1, 6)], {1: 6})
+
+    def test_explicit_sprite_mask_is_scaled_before_the_sprite_is_cropped(self):
+        from PIL import Image
+        from UnityPy.export import SpriteHelper
+
+        class Sprite(SimpleNamespace):
+            image = property(SpriteHelper.get_image_from_sprite)
+
+        def texture(oid, size, top, bottom):
+            image = Image.new('RGBA', (size, size), bottom)
+            image.paste(top, (0, 0, size, size // 2))
+            return SimpleNamespace(path_id=oid, read=lambda: SimpleNamespace(m_Width=size, m_Height=size, image=image))
+
+        colour = texture(1, 8, (2, 3, 4, 255), (42, 13, 12, 255))
+        alpha = texture(2, 4, (123, 0, 0, 255), (56, 0, 0, 255))
+        render = SimpleNamespace(texture=colour, alphaTexture=alpha, settingsRaw=2,
+                                 textureRect=SimpleNamespace(x=2, y=4, width=4, height=4))
+        data = Sprite(m_RD=render, m_AtlasTags=[], m_SpriteAtlas=None, assets_file=SimpleNamespace(_cache={}))
+        sprite = SimpleNamespace(read=lambda: data, read_typetree=lambda: {})
+        with patch('worker.texture_picture', side_effect=lambda tex: tex.image):
+            picture = preview.sprite_canvas(sprite)
+        self.assertEqual(picture.size, (4, 4))
+        self.assertEqual(picture.getpixel((0, 0)), (2, 3, 4, 123))
+        self.assertEqual(picture.getpixel((0, 3)), (2, 3, 4, 106))
+
+    def test_name_fallback_requires_one_unclaimed_pair_of_the_same_dimensions(self):
+        main = self.texture(1, 'art', (8, 4))
+        mask = self.texture(2, 'art[alpha]', (8, 4))
+        self.check_pairs([main, mask], {1: 2})
+        self.check_pairs([main, self.texture(3, 'art_alpha', (8, 8))], {})
+        self.check_pairs([main, mask, self.texture(3, 'art_alpha', (8, 4))], {})
+        self.check_pairs([main, mask, self.texture(3, 'art', (8, 4))], {})
+        self.check_pairs([main, mask], {}, excluded={2})
+        other = self.texture(3, 'other', (8, 4))
+        self.check_pairs([main, mask, other, self.link(4, 3, 2)], {3: 2})
+        self.check_pairs([main, mask, other, self.link(4, 3, 2, 'Sprite')], {})
+        self.check_pairs([main, mask, other, self.link(4, 3, 2), self.link(5, 3, 1)], {})
+
+
 class Camera(unittest.TestCase):
     def test_the_game_camera_frames_the_illustration(self):
         pointer = lambda value: {'m_FileID': 0, 'm_PathID': value}

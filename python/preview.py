@@ -385,6 +385,63 @@ def skeleton_data(resource):
     return spine.read_skeleton(data)
 
 
+def bundle_picture_pairs(objects, resolve, excluded):
+    """Explicit material links may use a smaller mask. A name alone is only
+    evidence for a unique, same-size pair with neither texture spoken for."""
+    materials, sprite_textures = {}, {}
+    reserved = set(excluded)
+    for oid, obj in objects.items():
+        if obj.type.name == 'Material':
+            textures = dict(obj.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', []))
+            alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
+            if alpha is not None:
+                reserved.add(alpha.path_id)
+                main = resolve(textures.get('_MainTex', {}).get('m_Texture'), 'Texture2D')
+                if main is not None:
+                    materials.setdefault(main.path_id, set()).add(alpha.path_id)
+        elif obj.type.name == 'Sprite':
+            render = obj.read_typetree().get('m_RD', {})
+            main = resolve(render.get('texture'), 'Texture2D')
+            alpha = resolve(render.get('alphaTexture'), 'Texture2D')
+            if main is not None:
+                sprite_textures[oid] = main.path_id
+                # Portraits and Sprites with their own masks are rendered
+                # through their own decoders, including the Sprite's crop.
+                if oid in excluded or alpha is not None:
+                    reserved.add(main.path_id)
+            if alpha is not None:
+                reserved.add(alpha.path_id)
+
+    sprites = set(sprite_textures.values())
+    textures, art = {}, set()
+    for oid, obj in objects.items():
+        if obj.type.name != 'Texture2D' or (oid in reserved and oid not in sprites):
+            continue
+        data = obj.read()
+        name = key(data.m_Name)
+        if oid in sprites:
+            art.add(name)
+        if oid not in reserved:
+            textures[oid] = (name, data.m_Width, data.m_Height)
+    pairs, colours, masks = {}, {}, {}
+    for oid, (name, width, height) in textures.items():
+        if oid in materials:
+            ids = materials[oid]
+            if len(ids) == 1:
+                pairs[oid] = objects[next(iter(ids))]
+            continue
+        bare = ALPHA.sub('', name)
+        bucket = masks if bare != name else colours
+        bucket.setdefault((bare, width, height), []).append(oid)
+    for identity, ids in colours.items():
+        possible = masks.get(identity, ())
+        if len(ids) == len(possible) == 1:
+            pairs[ids[0]] = objects[possible[0]]
+    # If Spine metadata is missing its atlas may still be listed. Only the
+    # Sprite's own texture can represent the named art in the picture tabs.
+    return {oid: mask for oid, mask in pairs.items() if oid in sprites or textures[oid][0] not in art}, sprite_textures
+
+
 def pair_alpha(resources):
     """Pictures by name, each with its separate alpha texture."""
     pictures = {}
@@ -789,42 +846,22 @@ class Contents:
                     used.add(atlas.path_id)
                     used.update(obj.path_id for pair in pages for obj in pair if obj is not None)
                 self.add_model(label, model_resources(relative, skeleton, atlases), None, f'bundle:{relative}:{oid}', views.get(skeleton.path_id))
-            # Pictures whose alpha is a texture of its own, paired by their materials or names.
-            alphas = {}
-            for obj in objects.values():
-                if obj.type.name == 'Material':
-                    textures = dict(obj.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', []))
-                    main = resolve(textures.get('_MainTex', {}).get('m_Texture'), 'Texture2D')
-                    alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
-                    if main is not None and alpha is not None:
-                        alphas.setdefault(main.path_id, alpha)
-            # A consumed Spine mask must never be paired by name with a
-            # different, same-named Sprite texture.
-            named = {key(obj.read().m_Name): obj for obj in objects.values()
-                     if obj.type.name == 'Texture2D' and obj.path_id not in used}
-            for name, obj in named.items():
-                bare = ALPHA.sub('', name)
-                if bare != name and bare in named:
-                    alphas.setdefault(named[bare].path_id, obj)
-            portrait_textures = set()
+            portrait_masks = set()
             for oid, tree in trees.items():
                 groups = portrait_groups(tree, resolve)
                 if not groups:
                     continue
-                for _, body, _, faces in groups:
-                    for sprite in [body, *(entry[1] for entry in faces)]:
-                        used.add(sprite.path_id)
-                        texture = resolve(sprite.read_typetree().get('m_RD', {}).get('texture'), 'Texture2D')
-                        if texture:
-                            portrait_textures.add(texture.path_id)
+                for _, body, mask, faces in groups:
+                    used.add(body.path_id)
+                    used.update(sprite.path_id for _, sprite, _, _ in faces)
+                    if mask is not None:
+                        portrait_masks.add(mask.path_id)
+                    portrait_masks.update(alpha.path_id for _, _, alpha, _ in faces if alpha is not None)
                 name = groups[0][1].read().m_Name
                 self.add({'id': item_id('portrait', relative, oid), 'kind': 'portrait', 'name': re.sub(r'\$\d+$', '', name), 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'variants': len(groups)},
                          lambda out, groups=groups: self.write_portrait(out, groups))
-            merged = set()
+            alphas, sprite_textures = bundle_picture_pairs(objects, resolve, used | portrait_masks)
             for main_id, alpha in alphas.items():
-                if main_id in used or main_id in portrait_textures:
-                    continue
-                merged.add(main_id)
                 main = objects[main_id]
                 resource = Resource(main.read().m_Name + '.png', relative, obj=main, alpha=Resource('', relative, obj=alpha))
                 self.add({'id': item_id('picture', relative, main_id), 'kind': 'image', 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': relative, 'origin': 'mod' if self.root else 'game', 'alpha': True},
@@ -835,7 +872,7 @@ class Contents:
                 if kind not in ('Texture2D', 'Sprite', 'TextAsset', 'AudioClip') or (kind in ('Texture2D', 'Sprite') and oid in used):
                     continue
                 # A sprite of a picture listed with its alpha merged is that picture again.
-                if kind == 'Sprite' and (obj.read_typetree().get('m_RD', {}).get('texture') or {}).get('m_PathID') in merged:
+                if kind == 'Sprite' and sprite_textures.get(oid) in alphas:
                     continue
                 name = obj.read().m_Name
                 entry = {'id': item_id('object', relative, oid), 'kind': {'Texture2D': 'image', 'Sprite': 'image', 'TextAsset': 'text', 'AudioClip': 'audio'}[kind], 'name': name, 'type': kind, 'source': relative, 'origin': 'mod' if self.root else 'game', 'bundleObject': True}
@@ -958,6 +995,17 @@ def sprite_canvas(sprite, alpha=None):
     """A sprite at its full rectangle: Unity packs sprites tightly and records the offset."""
     from PIL import Image
     data = sprite.read()
+    # SpriteHelper merges alpha before cropping but assumes equal dimensions.
+    # Give it the explicit pair in Unity's bottom-up orientation so it can
+    # still handle the Sprite's own trim, rotation and mesh.
+    render = data.m_RD
+    if render.texture and render.alphaTexture and not data.m_SpriteAtlas and not data.m_AtlasTags:
+        cache = data.assets_file._cache
+        pair = (render.texture.path_id, render.alphaTexture.path_id)
+        if pair not in cache:
+            mask = Resource('', '', obj=render.alphaTexture)
+            merged = Resource('', '', obj=render.texture, alpha=mask).picture()
+            cache[pair] = merged.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
     picture = data.image.convert('RGBA')
     tree = sprite.read_typetree()
     rect, offset = tree.get('m_Rect', {}), tree.get('m_RD', {}).get('textureRectOffset', {})
