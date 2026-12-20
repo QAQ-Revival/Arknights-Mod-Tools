@@ -87,4 +87,5 @@ class StoryIndex(unittest.TestCase):
         self.assertEqual(refs['avg/bg/common.ab']['storyIds'], ['act12side'])
         self.assertEqual(refs['avg/images/pic_rogue_6_17.ab']['storyIds'], ['rogue_6'])
         self.assertEqual(data['titles']['avg/imgs/album.ab']['main_1'], 2)
-        self.assertEqual(run({'action': 'story-image-titles', 'gamePath': ''}), {'success': True, 'titles': {}, 'stories': {}, 'refs': {}, 'albums': {}})
+        self.assertEqual(run({'action': 'story-image-titles', 'gamePath': ''}), {'success': True, 'titles': {}, 'stories': {}, 'refs': {}, 'albums': {},
+                         'names': {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}}})

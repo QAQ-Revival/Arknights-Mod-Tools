@@ -5,6 +5,7 @@ The tables are TextAssets in bundles the resource manifest names by asset path
 fields needed here are read, by their slots in the table layout (the same layout
 Ark-Unpacker's generated fbs/CN/charword_table.py describes).
 """
+import re
 import struct
 from functools import lru_cache
 
@@ -122,6 +123,55 @@ def operator_forms(roots):
     """Operators with forms (Amiya: caster char_002_amiya, guard char_1001_amiya2, medic char_1037_amiya3),
     from the game's char_patch_table and character_table: {operator id: [(form id, profession)]}."""
     return _forms(tuple(roots))
+
+
+# DisplayMetaData: 1 homeBackgroundData, 2 nameCardV2Data.
+# HomeBackgroundData: 2 homeBgDataList (0 bgId, 5 bgName), 4 themeList (0 id, 5 tmName).
+# NameCardV2Data: 2 skinData, (id, {1 name}).
+# AudioData: 0 bgmBanks (0 intro, 1 loop, 6 name), 5 musics (1 name, 2 bank).
+@lru_cache(maxsize=2)
+def _resource_names(roots):
+    names = {'namecards': {}, 'themes': {}, 'homeBackgrounds': {}, 'music': {}}
+
+    def put(kind, key, name):
+        if key and name and name.strip():
+            names[kind].setdefault(key.casefold(), name.strip())
+
+    data = table_bytes(list(roots), 'display_meta_table')
+    if data:
+        fb = FlatBuffer(data[128:])
+        root = fb.u32(0)
+        home, cards = fb.table(root, 1), fb.table(root, 2)
+        for entry in fb.vector(home, 2) if home else []:
+            put('homeBackgrounds', fb.string(entry, 0), fb.string(entry, 5))
+        for entry in fb.vector(home, 4) if home else []:
+            put('themes', fb.string(entry, 0), fb.string(entry, 5))
+        for entry in fb.vector(cards, 2) if cards else []:
+            put('namecards', fb.string(entry, 0), fb.string(fb.table(entry, 1), 1))
+    data = table_bytes(list(roots), 'audio_data')
+    if data:
+        fb = FlatBuffer(data[128:])
+        root = fb.u32(0)
+        titles = {}
+        for entry in fb.vector(root, 5):
+            bank, title = fb.string(entry, 2), fb.string(entry, 1)
+            if bank and title:
+                titles.setdefault(bank, title)
+        # A piece is the clips its bank plays, an opening and a loop. Its bundle is named after
+        # the piece, or after the one clip it holds.
+        for entry in fb.vector(root, 0):
+            title = titles.get(fb.string(entry, 6))
+            for clip in filter(None, (fb.string(entry, 0), fb.string(entry, 1))):
+                put('music', clip, title)
+                put('music', re.sub(r'_(?:intro|loop)$', '', clip, flags=re.I), title)
+    return names
+
+
+def resource_names(roots):
+    """The game's own names of things a Mod replaces whole, by kind and casefolded id: name cards
+    (nc_rhodes_light), home themes (tm_rhodes_day), home backgrounds (bg_rhodes_day), and music by
+    its asset path (audio/sound_beta_2/music/<set>/<piece>, also with _intro and _loop)."""
+    return _resource_names(tuple(roots))
 
 
 def story_image_titles(roots):

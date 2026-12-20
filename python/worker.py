@@ -402,8 +402,10 @@ def export_selected(request, plans, payloads, requires_selection=False, *, sourc
 
 def run(request, *, payload_sink=None):
     if request.get("action") == "story-image-titles":
+        from gamedata import resource_names
         from story_index import story_index
-        return {"success": True, **story_index(game_roots(request.get("gamePath")))}
+        roots = game_roots(request.get("gamePath"))
+        return {"success": True, **story_index(roots), "names": resource_names(roots)}
     if request.get("action") == "build-bundles":
         from bundle_builder import build_bundles
         return build_bundles(request)
