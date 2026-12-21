@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import json
+import lzma
 import os
 import re
 import sys
@@ -20,9 +21,30 @@ from lz4ak import decompress_lz4ak
 from texture_pairs import companions, normalized, read_rgba, scaled, stock_effect, use_mask
 from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
 
-CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
 MAX_BUNDLE = 512 * 1024 * 1024
 BUNDLE_EXTS = {".ab", ".bundle", ".unity3d"}
+
+
+def decompress_unity_lzma(data, size):
+    """UnityFS stores the output size separately. Legacy writers may also emit an end marker."""
+    if len(data) < 5 or not 0 <= size <= MAX_BUNDLE:
+        raise ValueError("Invalid UnityFS LZMA block bounds")
+    rest, lc = divmod(data[0], 9)
+    pb, lp = divmod(rest, 5)
+    # No match can reach beyond the start of the block. Limit both the
+    # decoder's dictionary and its output before loading any node data.
+    window = max(4096, min(size, int.from_bytes(data[1:5], "little")))
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[
+        dict(id=lzma.FILTER_LZMA1, dict_size=window, lc=lc, lp=lp, pb=pb),
+    ])
+    result = decoder.decompress(memoryview(data)[5:], max_length=size + 1)
+    if len(result) != size:
+        raise ValueError("UnityFS LZMA block size mismatch")
+    return result
+
+
+CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
+CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZMA] = decompress_unity_lzma
 
 
 def safe_name(name):
