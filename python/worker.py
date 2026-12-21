@@ -313,6 +313,13 @@ def bundle_records(file, return_env=False, aliases=()):
                 label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', obj.read().m_Name).rstrip('. ')
                 suffix = '__binding_' + signature if len(same_name) > 1 else ''
                 add(obj, naming + '__texture_' + (label or 'unnamed') + suffix + '.png', 'texture')
+                # A supplementary sheet can be named simply "atlas#0". Only
+                # assign it to artwork when a single prefab owns the texture.
+                owners = contexts.get(obj.path_id, ())
+                if len(owners) == 1:
+                    owner = re.fullmatch(r'(?:sp_)?illust_(char_\d+_[a-z0-9]+_(?:1\+?|2|[a-z0-9]+[#@]\d+))b?', next(iter(owners)), re.I)
+                    if owner:
+                        records[-1]['appearanceAliases'] = [owner[1].lower()]
                 if id(obj) in earlier_pages:
                     records[-1]['earlierName'] = True
     unique = {}
@@ -428,9 +435,11 @@ def export_selected(request, plans, payloads, requires_selection=False, *, sourc
         if plan['id'] not in selected_ids or not plan['bundle']:
             continue
         item = {'file': plan['target'], 'bundle': plan['bundle'], 'target': plan['resource']}
+        if plan.get('appearanceAliases'):
+            item['appearanceAliases'] = plan['appearanceAliases']
         if source_bindings:
             original = source_bindings.get(root / plan['source'], {})
-            if original.get('appearanceAliases'):
+            if not item.get('appearanceAliases') and original.get('appearanceAliases'):
                 item['appearanceAliases'] = original['appearanceAliases']
             if original.get('assets') and original['bundle'].casefold() == plan['bundle'].casefold():
                 inherited[plan['bundle']] = original['assets']
@@ -630,6 +639,8 @@ def run(request, *, payload_sink=None):
         plan_id = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
         payloads[key] = (relative, data, plan_id)
         plans.append({'id': plan_id, 'source': item['source'], 'asset': item['asset'], 'target': relative, 'resource': name, 'bundle': bundle, 'matched': matched, 'changed': name != item['target'], 'comparison': comparison, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'extraTexture': '__texture_' in name, **({'alphaMergedFrom': item['alphaObject'].read().m_Name} if merge_alpha else {}), **({'alphaResampling': item['alphaResampling']} if item.get('alphaResampling') else {})})
+        if current and current.get('appearanceAliases'):
+            plans[-1]['appearanceAliases'] = current['appearanceAliases']
     if not plans:
         raise ValueError("No supported resource bindings found")
     if not roots:

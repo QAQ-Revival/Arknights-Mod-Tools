@@ -364,6 +364,30 @@ class LooseMod(unittest.TestCase):
             self.assertEqual(page.getpixel((0, 0)), (255, 0, 0, 128))
         self.assertEqual((self.output / art['id'] / 'image.png').read_bytes(), (inputs / '2.png').read_bytes())
 
+        # A converted base Mod can contain just one full RGBA page, with
+        # a different size than the original and no separate alpha file.
+        build = 'build_' + name
+        bindings[0]['target'] = records[0]['target'] = build + '.png'
+        objects[2].read = lambda: SimpleNamespace(m_Name=build + '.skel', m_Script=skeleton())
+        Image.new('RGBA', (8, 8), (230, 145, 32, 96)).save(inputs / '0.png')
+        with patch('worker.bundle_records', return_value=(records, [], [], env)):
+            contents = preview.Contents(dict(request, bindings=bindings[:1]))
+        model, = [item for item in contents.items if item['kind'] == 'spine']
+        self.assertEqual((model['role'], model['borrowed'], model['source']), ('build', True, '0.png'))
+        self.assertFalse(any(item['kind'] == 'image' and item['source'] == '0.png' for item in contents.items))
+        result = preview.extract(dict(request, output=str(self.output / 'build'), items=[model['id']]), contents)['results']
+        self.assertEqual(result[model['id']]['origins'], {'skeleton': 'game', 'atlas': 'game', 'pages': ['mod']})
+        with Image.open(self.output / 'build' / model['id'] / 'page1.png') as page:
+            self.assertEqual(page.getpixel((0, 0)), (230, 145, 32, 96))
+
+    def test_straight_pages_can_have_black_padding_and_bright_edges(self):
+        from PIL import Image
+        page = Image.new('RGBA', (20, 20))
+        page.paste((48, 32, 17, 64), (0, 0, 10, 10))
+        self.assertFalse(preview.has_straight_alpha(page))
+        page.paste((224, 192, 144, 64), (0, 0, 10, 10))
+        self.assertTrue(preview.has_straight_alpha(page))
+
     def test_a_busy_preview_directory_retries_publication_without_decoding_twice(self):
         request = {'source': str(self.root), 'output': str(self.output)}
         contents = preview.Contents(request)

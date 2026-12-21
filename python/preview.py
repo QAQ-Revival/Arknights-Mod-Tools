@@ -345,7 +345,10 @@ def model_resources(relative, skeleton, atlases, replacements=None):
     def part(obj, alpha=None):
         override = replacements.get(id(obj)) if replacements else None
         if override:
-            return Resource(override.name, override.source, file=override.file, alpha=alpha)
+            page = Resource(override.name, override.source, file=override.file, alpha=override.alpha or alpha)
+            # The original may use a separate mask while the Mod supplies full RGBA.
+            page.fallback_alpha = page.alpha is not None and page.alpha.origin == 'game'
+            return page
         return Resource(obj.read().m_Name, relative, origin='game' if replacements else 'mod', obj=obj, alpha=alpha)
     return {'skeleton': part(skeleton),
             'atlases': [(part(atlas), [part(main, part(alpha) if alpha else None) for main, alpha in pages])
@@ -371,9 +374,21 @@ def has_straight_alpha(picture):
     from PIL import ImageChops
     r, g, b, a = picture.split()
     transparent = a.point(lambda value: 255 if value == 0 else 0)
-    coloured = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda value: 255 if value > 8 else 0)
+    brightest = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    coloured = brightest.point(lambda value: 255 if value > 8 else 0)
     count = ImageChops.multiply(transparent, coloured).histogram()[255]
-    return count > transparent.histogram()[255] // 100
+    if count > transparent.histogram()[255] // 100:
+        return True
+    # Some exporters clear all fully transparent pixels on a straight-alpha
+    # page. Test the actual edges too: in PMA, RGB cannot exceed alpha.
+    # Ignore near-zero/opaque pixels and allow compression error as in AMR.
+    partial = a.point(lambda value: 255 if 17 <= value <= 239 else 0)
+    samples = partial.histogram()[255]
+    if samples < 50:
+        return False
+    excess = ImageChops.subtract(brightest, a)
+    over = sum(ImageChops.multiply(partial, excess).histogram()[17:])
+    return over * 25 >= samples
 
 
 def save_png(picture, file):
@@ -718,21 +733,24 @@ class Contents:
             raise ValueError('Missing story portrait body')
         return self.write_portrait(out, [({}, res, None, []) for res in bodies], lambda res, _, output: res.write_png(output))
 
-    def bind_battle_pages(self, textures):
-        """Converted single-facing chibis contain the replacement texture but
-        leave the skeleton and atlas in the game. Do not guess from size or
-        name alone: the binding and the Spine material must agree."""
+    def bind_model_pages(self, textures, local_models):
+        """Recover page-only replacements through the game's material references.
+        A local skeleton or atlas takes precedence over borrowing a whole model."""
         from worker import bundle_records, normalized
-        # Hundreds of ordinary illustrations have a spare mask with the same
-        # naming prefix. Only a colour page warrants opening the game bundle.
-        candidates = {res.bundle: {} for res in textures if res.bundle
-                      and res.bundle.lower().startswith(('chararts/', 'skinpack/', 'charpack/'))
-                      and EXTRA_BATTLE.fullmatch(res.name)}
+        candidates = {}
+        for resource in textures:
+            bundle = resource.bundle
+            if not bundle or not bundle.lower().startswith(('chararts/', 'skinpack/', 'charpack/', 'arts/dynchars/')):
+                continue
+            stem = ALPHA.sub('', PurePosixPath(resource.name).stem)
+            model = key(ATLAS.sub('', PAGE.sub('', stem)))
+            if model in local_models:
+                continue
+            if (role(model) in ('front', 'back', 'build', 'dynamic', 'portrait', 'entrance')
+                    or re.fullmatch(r'char_\d+_[a-z0-9]+', model) or EXTRA_BATTLE.fullmatch(stem + '.png')):
+                candidates.setdefault(bundle, {})[normalized(resource.name)] = resource
         if not candidates:
             return textures
-        for resource in textures:
-            if resource.bundle in candidates and '__texture_' in resource.name.lower():
-                candidates[resource.bundle][normalized(resource.name)] = resource
         consumed = set()
         for bundle, resources in candidates.items():
             try:
@@ -742,17 +760,26 @@ class Contents:
                                     for r in records if normalized(r['target']) in resources}
                     if not replacements:
                         continue
+                    pair_alpha(resources.values())
                     for asset in env.assets:
                         for oid, label, skeleton, atlases in bundle_models(bundle_trees(asset.objects), resolver(asset.objects)):
-                            if role(label) != 'battle' or not atlases or any(not pages for _, pages in atlases):
+                            if not atlases or any(not pages for _, pages in atlases):
                                 continue
                             matched = [replacements[id(obj)] for _, pages in atlases for pair in pages
                                        for obj in pair if id(obj) in replacements]
                             if not matched:
                                 continue
+                            # Some single-facing prefabs name the skeleton after the
+                            # outfit. The page exported by the worker carries the role.
+                            first = ATLAS.sub('', PAGE.sub('', ALPHA.sub('', PurePosixPath(matched[0].name).stem)))
+                            if role(first) in ('front', 'back', 'build'):
+                                label = first
+                            if key(label) in local_models:
+                                continue
                             parts = model_resources(relative, skeleton, atlases, replacements)
                             self.add_model(label, parts, bundle, f'bound:{relative}:{oid}', borrowed_source=matched[0].source)
                             consumed.update(matched)
+                            consumed.update(res.alpha for res in matched if res.alpha is not None)
             except Exception as error:
                 # Keep the loose pictures reachable if the original bundle is unavailable.
                 self.warnings.append({'code': 'bundleUnreadable', 'file': bundle, 'detail': str(error)[:240]})
@@ -773,15 +800,21 @@ class Contents:
                 textures.append(resource)
             else:
                 others.append(resource)
+        models = set(skeletons) | {ATLAS.sub('', atlas) for atlas in atlases}
         if self.roots:
-            textures = self.bind_battle_pages(textures)
+            textures = self.bind_model_pages(textures, models)
         pictures, alphas = pair_alpha(textures)
         used = set()
-        for name in sorted(set(skeletons) | {ATLAS.sub('', atlas) for atlas in atlases}):
+        for name in sorted(models):
             model_atlases = sorted((atlas for atlas in atlases if atlas == name or ATLAS.sub('', atlas) == name), key=lambda atlas: int(ATLAS.search(atlas).group(1)) if ATLAS.search(atlas) else 0)
             pages = {atlas: sorted((page for page in pictures if page == atlas or PAGE.sub('', page) == atlas), key=lambda page: int(PAGE.search(page).group(1)) if PAGE.search(page) else 0) for atlas in model_atlases}
             label = skeletons[name].name if name in skeletons else atlases[model_atlases[0]].name
             parts = {'skeleton': skeletons.get(name), 'atlases': [(atlases[atlas], [pictures[page] for page in pages[atlas]]) for atlas in model_atlases]}
+            if not model_atlases and self.roots:
+                # Keep custom pages alongside a custom skeleton even when only
+                # the atlas needs to be borrowed from the game.
+                pages[name] = [page for page in pictures if ATLAS.sub('', PAGE.sub('', page)) == name]
+                parts['pages'] = {page: pictures[page] for page in pages[name]}
             used.update(page for names in pages.values() for page in names)
             for names in pages.values():
                 for page in names:
@@ -861,6 +894,7 @@ class Contents:
         if not atlases:
             atlas_names = sorted((value for value in found if value.endswith('.atlas') and (value[:-6] == name or ATLAS.sub('', value[:-6]) == name)))
             atlases = [(found[value], []) for value in atlas_names]
+        pictures.update(parts.get('pages', {}))
         completed = []
         for atlas, pages in atlases:
             stem = key(PurePosixPath(atlas.name).stem)
