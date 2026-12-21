@@ -62,3 +62,8 @@ class TextureQuality(unittest.TestCase):
             self.assertTrue(changed['samePlate'])
             self.assertEqual(changed['changed'], 1)
             self.assertEqual(changed['bounds'], (6, 81, 7, 82))
+            im.paste((43, 80, 180, 255), (151, 21, 166, 37))
+            im.save(base / 'edit.png')
+            diff = compare_parts.difference(base / 'copy.png', base / 'edit.png', True)
+            self.assertIn('at', diff)
+            self.assertNotIn('noise', diff)

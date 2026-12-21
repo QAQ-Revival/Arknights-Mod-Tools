@@ -1,7 +1,7 @@
 """On-demand part comparisons, using the original inputs before preview scaling."""
 import hashlib
 from pathlib import Path
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 from pc_layout import checked_file
 from stock import pixels
@@ -30,23 +30,64 @@ def inspect(version):
     return result
 
 
-def difference(a, b):
+def maximum(x, y):
+    r, g, b, a = ImageChops.difference(x, y).split()
+    return ImageChops.lighter(ImageChops.lighter(r, g), ImageChops.lighter(b, a))
+
+
+def local_peak(delta):
+    # First occurrence only. The centre of a bounding box can fall between
+    # two unrelated changes where the pictures are actually identical.
+    value = delta.getextrema()[1]
+    mask = delta.point(lambda x: 255 if x == value else 0)
+    y = mask.getbbox()[1]
+    return [mask.crop((0, y, mask.width, y + 1)).getbbox()[0], y]
+
+
+def difference(a, b, plate=False):
     # Include alpha and all RGB channels. A one-pixel change survives even
     # when two scaled-down previews would be indistinguishable.
     with Image.open(a) as x, Image.open(b) as y:
+        details = {}
         if x.size != y.size:
-            return {'sizes': [x.size, y.size]}
-        r, g, blue, alpha = ImageChops.difference(x.convert('RGBA'), y.convert('RGBA')).split()
-        delta = ImageChops.lighter(ImageChops.lighter(r, g), ImageChops.lighter(blue, alpha))
-        return {'changed': sum(delta.histogram()[1:]), 'bounds': delta.getbbox(),
-                'peak': delta.getextrema()[1], 'peakTileMean': delta.reduce(12).getextrema()[1]}
+            details['sizes'] = [x.size, y.size]
+            if abs(x.width*y.height - y.width*x.height) > max(x.width, y.width) or not 0.94 <= x.height/y.height <= 1.064:
+                return details
+            if x.width * x.height < y.width * y.height:
+                x, y = y, x
+            y = y.resize(x.size, Image.Resampling.LANCZOS)
+        x, y = x.convert('RGBA'), y.convert('RGBA')
+        if plate:
+            x, y = (Image.frombytes('RGBA', im.size, im.convert('RGBa').tobytes()) for im in (x, y))
+        delta = maximum(x, y)
+        hist = delta.histogram()
+        n = x.width * x.height
+        changed = n - hist[0]
+        peak = delta.getextrema()[1]
+        details.update(changed=changed, bounds=delta.getbbox(), peak=peak, peakTileMean=delta.reduce(12).getextrema()[1])
+        if not changed or n > 12_000_000:
+            return details
+        if changed < max(32, n // 500) and peak > 3:
+            return dict(details, at=local_peak(delta))
+        # Spatial coherence is more informative than the number of changed
+        # pixels. These badges are diagnostic only, never a removal decision.
+        mean = sum(i * count for i, count in enumerate(hist)) / n
+        for size, limit in ((32, 4), (16, 7), (8, 15), (4, 42)):
+            blur = ImageFilter.BoxBlur((size - 1) / 2)
+            residual = maximum(x.filter(blur), y.filter(blur))
+            if residual.getextrema()[1] > (2 if mean < .05 else limit):
+                return dict(details, at=local_peak(residual))
+        if mean <= 2.65 and peak <= 220 and sum(hist[33:]) <= n * .003:
+            details['noise'] = True
+        return details
 
 
 def compare(a, b):
     names = sorted(set(a) | set(b))
     changed = [k for k in names if k not in a or k not in b or a[k][0] != b[k][0]]
     details = {'files': len(names), 'different': len(changed)}
-    main = [k for k in names if k.endswith('.png') and not k.endswith('[alpha].png')]
+    main = sorted((k for k in names if k.endswith('.png')), key=lambda k: k.endswith('[alpha].png'))
+    plate = all(k.startswith('char_') and '__texture_' not in k and not k.endswith('[alpha].png') for k in names)
     # Report the principal painting separately from its cropped "b" image.
     for key in main:
         if key not in a or key not in b:
@@ -56,7 +97,7 @@ def compare(a, b):
                 details['samePlate'] = True
             continue
         if 'texture' not in details:
-            details.update(texture=key, **difference(a[key][1], b[key][1]))
+            details.update(texture=key, **difference(a[key][1], b[key][1], plate))
     return details
 
 
