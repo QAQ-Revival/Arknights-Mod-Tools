@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import UnityPy
+import stock
 from UnityPy.enums import CompressionFlags
 from UnityPy.export import Texture2DConverter
 from UnityPy.helpers import CompressionHelper
@@ -459,6 +460,9 @@ def export_selected(request, plans, payloads, requires_selection=False, *, sourc
 
 
 def run(request, *, payload_sink=None):
+    if request.get("action") == "compare-parts":
+        import compare_parts
+        return compare_parts.run(request)
     if request.get("action") == "story-image-titles":
         from gamedata import resource_names
         from story_index import story_index
@@ -568,6 +572,7 @@ def run(request, *, payload_sink=None):
             if choices[0].get('alphaAmbiguous'):
                 raise ValueError('Current PC texture has ambiguous alpha references')
             merged_alphas.add(id(candidate['alphaObject']))
+    signatures = {}
     for item in candidates:
         if item.get('file') in consumed:
             continue
@@ -626,11 +631,15 @@ def run(request, *, payload_sink=None):
                     baseline_size = (baseline_object.m_Width, baseline_object.m_Height)
                     if image.size != baseline_size:
                         warnings.append({'code': 'dimensionsChanged', 'file': name, 'asset': f'{image.width}×{image.height} → {baseline_size[0]}×{baseline_size[1]}'})
-                    comparison = 'identical' if image.size == baseline_size and image.convert('RGBA').tobytes() == baseline_object.image.convert('RGBA').tobytes() else 'different'
+                    signature = stock.pixels(image)
+                    comparison = 'identical' if image.size == baseline_size and signature == stock.pixels(baseline_object.image) else 'different'
             else:
                 original = baseline_object.m_Script
                 original = original.encode('utf-8', 'surrogateescape') if isinstance(original, str) else bytes(original)
                 comparison = 'identical' if original == data else 'different'
+                signature = hashlib.sha256(data).hexdigest()
+            if comparison != 'identical' and stock.matches(logical_path(bundle), name, signature):
+                signatures[relative.casefold()] = True
         key = relative.casefold()
         if key in payloads:
             if payloads[key][1] != data:
@@ -641,6 +650,7 @@ def run(request, *, payload_sink=None):
         plans.append({'id': plan_id, 'source': item['source'], 'asset': item['asset'], 'target': relative, 'resource': name, 'bundle': bundle, 'matched': matched, 'changed': name != item['target'], 'comparison': comparison, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'extraTexture': '__texture_' in name, **({'alphaMergedFrom': item['alphaObject'].read().m_Name} if merge_alpha else {}), **({'alphaResampling': item['alphaResampling']} if item.get('alphaResampling') else {})})
         if current and current.get('appearanceAliases'):
             plans[-1]['appearanceAliases'] = current['appearanceAliases']
+    stock.classify(plans, signatures)
     if not plans:
         raise ValueError("No supported resource bindings found")
     if not roots:

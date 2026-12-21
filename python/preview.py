@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 
 import fsb5
 import spine
+from quality import art_size, has_straight_alpha, reconstruct, spine_size
 from texture_pairs import ART_MASK, scaled, use_mask
 from pc_layout import bundle_assets
 from pc_layout import CHARACTER, _current_file, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
@@ -323,7 +324,7 @@ class Resource:
             picture.putalpha(scaled(alpha, picture.size))
         return picture
 
-    def write_png(self, output):
+    def write_png(self, output, enhance=False):
         """Keep an already complete local PNG intact. A pack of expressions
         can otherwise spend most of its first open re-encoding the same PNGs."""
         if self.file is not None and self.alpha is None:
@@ -331,10 +332,12 @@ class Resource:
             with Image.open(self.file) as image:
                 if image.width * image.height > MAX_PIXELS or self.file.stat().st_size > MAX_LOOSE:
                     raise ValueError('Texture is too large')
-                if image.format == 'PNG' and not image.is_animated:
+                if image.format == 'PNG' and not image.is_animated and (not enhance or art_size(image.size) == image.size):
                     shutil.copyfile(self.file, output)
                     return image.size
         picture = self.picture()
+        if enhance:
+            picture = reconstruct(picture, art_size(picture.size))
         save_png(picture, output)
         return picture.size
 
@@ -363,32 +366,6 @@ def wav_length(resource):
             return round(clip.getnframes() / float(clip.getframerate() or 1), 3)
     except Exception:
         return None
-
-
-def has_straight_alpha(picture):
-    """Whether a page keeps colour in its transparent texels (straight alpha) or is premultiplied.
-    The materials do not tell: most say premultiplied, yet the game's base chibis, dynamic
-    illustrations and some battle chibis are straight. Measured on the game's own pages, the
-    texels a premultiplied page leaves fully transparent are black (at most 0.07% carry colour
-    above 8, compression noise), those of a straight page are not (16% to 99%)."""
-    from PIL import ImageChops
-    r, g, b, a = picture.split()
-    transparent = a.point(lambda value: 255 if value == 0 else 0)
-    brightest = ImageChops.lighter(ImageChops.lighter(r, g), b)
-    coloured = brightest.point(lambda value: 255 if value > 8 else 0)
-    count = ImageChops.multiply(transparent, coloured).histogram()[255]
-    if count > transparent.histogram()[255] // 100:
-        return True
-    # Some exporters clear all fully transparent pixels on a straight-alpha
-    # page. Test the actual edges too: in PMA, RGB cannot exceed alpha.
-    # Ignore near-zero/opaque pixels and allow compression error as in AMR.
-    partial = a.point(lambda value: 255 if 17 <= value <= 239 else 0)
-    samples = partial.histogram()[255]
-    if samples < 50:
-        return False
-    excess = ImageChops.subtract(brightest, a)
-    over = sum(ImageChops.multiply(partial, excess).histogram()[17:])
-    return over * 25 >= samples
 
 
 def save_png(picture, file):
@@ -1037,7 +1014,8 @@ class Contents:
                                      lambda out, texture=texture: self.write_object_picture(out, texture))
 
     def write_picture(self, out, resource):
-        width, height = resource.write_png(out / 'image.png')
+        art = resource.name.lower().startswith(('illust_', 'avg_', 'bg_', 'cg_')) or (resource.bundle or '').startswith(('avg/imgs/', 'arts/ui/namecardskin/'))
+        width, height = resource.write_png(out / 'image.png', enhance=art)
         return {'image': 'image.png', 'width': width, 'height': height}
 
     def write_object_picture(self, out, obj):
@@ -1051,6 +1029,7 @@ class Contents:
             if data.m_Width * data.m_Height > MAX_PIXELS:
                 raise ValueError('Texture is too large')
             picture = texture_picture(data).convert('RGBA')
+        picture = reconstruct(picture, art_size(picture.size))
         save_png(picture, out / 'image.png')
         return {'image': 'image.png', 'width': picture.width, 'height': picture.height}
 
@@ -1086,7 +1065,8 @@ class Contents:
                 picture = textures[index].picture()
                 straight = has_straight_alpha(picture)
                 name = f'page{base + index + 1}.png'
-                save_png(picture, out / name)
+                # Keep the atlas dimensions below in the source coordinate space.
+                save_png(reconstruct(picture, spine_size(picture.size), premultiplied=not straight), out / name)
                 pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
             for region in description['regions']:
                 regions.append({**region, 'page': region['page'] + base})

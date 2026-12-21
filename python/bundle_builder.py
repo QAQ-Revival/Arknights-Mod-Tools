@@ -16,6 +16,7 @@ import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
+from quality import art_size, has_straight_alpha, reconstruct, spine_size
 from texture_pairs import companions, read_rgba, scaled, stock_effect, use_mask
 from file_hashes import FileHashes
 from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, game_version, read_bindings, relative_path, relocations
@@ -165,6 +166,46 @@ def pixels(image):
     return image.size, hashlib.sha256(image.tobytes()).digest()
 
 
+def model_pages(records, winners, identity):
+    """Only pages whose effective atlas supplies logical dimensions are scalable.
+    Atlas files with no size fall back to physical texel coordinates in Unity."""
+    from spine import read_atlas
+    pages = set()
+    for rec in records:
+        target = rec['target'].lower()
+        if not target.endswith('.atlas'):
+            continue
+        override = winners.get(identity(rec['object']))
+        try:
+            if override:
+                raw = override[1].read_text('utf-8-sig')
+            else:
+                raw = rec['object'].read().m_Script
+                if isinstance(raw, bytes):
+                    raw = raw.decode('utf-8-sig')
+            atlas = read_atlas(raw)
+            for i, page in enumerate(atlas['pages']):
+                if page.get('width', 0) > 0 and page.get('height', 0) > 0:
+                    pages.add(target[:-6] + (f'__page{i+1}' if len(atlas['pages']) > 1 else ''))
+        except (ValueError, UnicodeError, IndexError, KeyError, TypeError):
+            continue
+    return pages
+
+
+def enhanced_texture(image, original, target, pages, relative):
+    name = target.lower().removesuffix('.png').removesuffix('[alpha]')
+    if name in pages:
+        size = spine_size(image.size)
+        if size != image.size:
+            return reconstruct(image, size, premultiplied=not has_straight_alpha(image))
+    elif name.startswith('illust_') or relative.lower().startswith(('avg/imgs/', 'avg/characters/', 'arts/ui/namecardskin/')):
+        # Native sprite geometry can bind a subrectangle. Restore the PC plate
+        # size only for proportional inputs and never expand beyond it.
+        size = art_size(image.size, (original.m_Width, original.m_Height))
+        return reconstruct(image, size)
+    return image
+
+
 def build_one(task):
     """Make one bundle from its original and the files that replace objects in it, write it into
     the build, and return its index entry. Runs in a process of its own in a large build."""
@@ -205,21 +246,27 @@ def build_one(task):
     changed = []
     expected = {}
     labels = {identity(r['object']): r['target'] for r in records}
+    pages = model_pages(records, winners, identity)
+    def write_texture(obj, image, target):
+        oid = identity(obj)
+        data = obj.read()
+        enhanced = enhanced_texture(image, data, target, pages, relative)
+        signature = pixels(enhanced)
+        if oid in expected and expected[oid] != signature:
+            raise ValueError('Conflicting separate alpha for ' + target)
+        data.set_image(enhanced, target_format=TextureFormat.RGBA32)
+        if enhanced is not image and data.m_TextureSettings.m_FilterMode == 0:
+            data.m_TextureSettings.m_FilterMode = 1
+        data.save()
+        expected[oid] = signature
+        changed.append(target)
     for record, file in winners.values():
         if record["kind"] == "texture":
             alpha = record.get('alphaObject')
             companion = pairs.get(str(file))
             explicit = identity(alpha) in winners if alpha else companion and companion[0] in direct_files
             for obj, image in texture_replacements(record, file, companion, explicit):
-                oid = identity(obj)
-                signature = pixels(image)
-                if oid in expected and expected[oid] != signature:
-                    raise ValueError('Conflicting separate alpha for ' + record['target'])
-                data = obj.read()
-                data.set_image(image, target_format=TextureFormat.RGBA32)
-                data.save()
-                expected[oid] = signature
-                changed.append(labels.get(oid, data.m_Name))
+                write_texture(obj, image, labels.get(identity(obj), record['target']))
         elif record["kind"] == "spine":
             data = record['object'].read()
             raw = file.read_bytes()
@@ -229,6 +276,20 @@ def build_one(task):
             changed.append(record['target'])
         else:
             raise ValueError("Unsupported resource binding")
+    if task.get('originalHD'):
+        from worker import texture_picture
+        for rec in records:
+            obj, target = rec['object'], rec['target']
+            if rec['kind'] != 'texture' or identity(obj) in expected:
+                continue
+            if target.lower().removesuffix('.png').removesuffix('[alpha]') not in pages:
+                continue
+            data = obj.read()
+            size = data.m_Width, data.m_Height
+            if spine_size(size) != size:
+                write_texture(obj, texture_picture(data).convert('RGBA'), target)
+    if not changed and not targets:
+        return None
     preserved = {identity(obj): hashlib.sha256(obj.get_raw_data()).digest() for obj in env.objects if identity(obj) not in expected}
     if len(env.files) != 1:
         raise ValueError("Unexpected bundle root layout")
@@ -253,7 +314,7 @@ def build_one(task):
     replacement = 'bundles/' + relative
     place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
-            "textureLayout": 2, "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "textureLayout": 3, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -526,6 +587,9 @@ def _build(request, hashes, pool):
             raise ValueError('Too many bundles in a single patch')
 
     names_read = {}
+    def original_hd(relative):
+        return request.get('originalHD') is True and relative.lower().startswith(('chararts/char_', 'skinpack/char_'))
+
     def plan(resources):
         """Which bundles to rebuild, reuse or remove for these resources, and
         the bundle records each resource matched."""
@@ -542,6 +606,8 @@ def _build(request, hashes, pool):
         if len(ids) > 1000:
             raise ValueError("Too many operators in a single preparation")
         requested = sorted(affected) if scoped else [item['bundle'] or item['key'] for item in resources]
+        if not scoped and not dry_run and request.get('originalHD') is True:
+            requested.extend(k for k in current_assets if original_hd(k))
         loaded = []
         reused = []
         fingerprints = {}
@@ -592,7 +658,17 @@ def _build(request, hashes, pool):
             previous = cache.get(relative.casefold()) if fully_bound else ()
             fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs, previous)
             cached = cached_bundle(cache, relative, before_hash, fingerprints[relative], hash_file)
-            if (cached and not dry_run and cached[0].get('textureLayout') != 2
+            if cached and not dry_run:
+                entry = cached[0]
+                # Use the worker's recorded target names. In particular, a
+                # normalized input key loses the "illust_" prefix.
+                artwork = relative.lower().startswith(('avg/imgs/', 'avg/characters/', 'arts/ui/namecardskin/'))
+                affected_pages = any(name.lower().endswith('.png') and (artwork or name.lower().startswith(
+                    ('illust_', 'build_', 'front_', 'back_', 'dyn_', 'sp_dyn_', 'entry_dyn_')))
+                    for name in entry.get('resources', []))
+                if bool(entry.get('originalHD')) != original_hd(relative) or (entry.get('textureLayout') != 3 and affected_pages):
+                    cached = None
+            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3)
                     and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
                 # A v1 build did not extract embedded alpha for split game
                 # materials. Inspect the original once, keep unaffected outputs.
@@ -613,12 +689,15 @@ def _build(request, hashes, pool):
                         matches[item['file']].append((relative, item['key']))
                 continue
             if fully_bound:
+                if not items and original_hd(relative):
+                    loaded.append((relative, original, before_hash, []))
+                    continue
                 if scoped and not items:
                     removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
                     continue
                 queued.append((relative, original, before_hash))
                 continue
-            if selected:
+            if selected or original_hd(relative):
                 loaded.append((relative, original, before_hash, selected))
             elif scoped:
                 removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
@@ -644,7 +723,7 @@ def _build(request, hashes, pool):
                 reused.append(({**entry, 'textureLayout': 2, 'source': original.relative_to(game.parent).as_posix(),
                                 'inputs': sorted(f.relative_to(source).as_posix() for _, f in selected),
                                 'assets': remembered_assets(relative)}, file))
-            elif selected:
+            elif selected or original_hd(relative):
                 loaded.append((relative, original, before_hash, selected))
             elif scoped:
                 removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
@@ -715,7 +794,7 @@ def _build(request, hashes, pool):
         for relative, original, before_hash, targets in loaded:
             if hash_file(original) != before_hash:
                 raise ValueError('Game resources changed during preparation')
-            tasks.append({'relative': relative, 'original': str(original), 'beforeHash': before_hash, 'source': str(source), 'stage': str(stage),
+            tasks.append({'relative': relative, 'originalHD': original_hd(relative), 'original': str(original), 'beforeHash': before_hash, 'source': str(source), 'stage': str(stage),
                           'sourcePath': original.relative_to(game.parent).as_posix(), 'targets': [(target, str(file)) for target, file in targets],
                           'fileHashes': {str(file): hash_resource(file) for _, file in targets}, 'approvedPairs': approved_pairs,
                           'companions': {str(f): (str(pairs[f][0]), pairs[f][1]) for _, f in targets if f in pairs},
@@ -727,10 +806,14 @@ def _build(request, hashes, pool):
             if hash_file(Path(tasks[index]['original'])) != tasks[index]['beforeHash']:
                 raise ValueError("Game resources changed during preparation")
             # Listed at once: a build that is stopped is continued from what it finished.
-            finished(entry)
+            if entry is not None:
+                finished(entry)
+            elif scoped:
+                item = tasks[index]
+                removed.append({'source': item['sourcePath'], 'sourceSha256': item['beforeHash'], 'logical': item['relative']})
             if in_place:
                 report('build', done, len(tasks))
-        built = pool.run(build_one, tasks, made)
+        built = [entry for entry in pool.run(build_one, tasks, made) if entry is not None]
         # The index lists the bundles in the order of the build, whichever finished first.
         bundles[len(bundles) - len(built):] = built
         lines = ["QAQR-ARKNIGHTS-PATCH\t1" if scoped else "QAQR-ARKNIGHTS-BUNDLES\t1", "GAME\t" + str(game)]
