@@ -96,6 +96,32 @@ class ScopedReload(unittest.TestCase):
                 changed = build_bundles(request)
                 self.assertEqual((changed['reusedBundleCount'], rebuilt), (1, ['b.ab']))
 
+    def test_a_package_cut_into_parts_keeps_its_bundle_whatever_order_the_parts_have(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            source = Path(directory)
+            def items(names, keys=None):
+                rows = []
+                for name in names:
+                    file = source / name
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(file.name)
+                    rows.append({'file': file, 'key': (keys or {}).get(file.name, file.name)})
+                return rows
+            package = items(['old/r/a.png', 'old/r/b.png', 'old/r/c.png'])
+            entry = {'inputs': ['old/r/a.png', 'old/r/b.png', 'old/r/c.png'], 'inputFingerprint': input_fingerprint(package, source, digest, set())}
+            parts = items(['1/r/c.png', '2/r/a.png', '3/r/b.png'])
+            self.assertIn(entry['inputFingerprint'], input_fingerprints(parts, source, digest, set(), [(entry, None)]))
+            # The bundle can have been made of two packages, each with a part, in the order of their names.
+            two = items(['old/r/c.png', 'more/r/a.png', 'more/r/b.png'])
+            both = {'inputs': ['more/r/a.png', 'more/r/b.png', 'old/r/c.png'], 'inputFingerprint': input_fingerprint(two, source, digest, set())}
+            self.assertIn(both['inputFingerprint'], input_fingerprints(items(['1/r/b.png', '2/r/c.png', '3/r/a.png']), source, digest, set(), [(both, None)]))
+            (source / '2/r/a.png').write_text('changed')
+            self.assertNotIn(entry['inputFingerprint'], input_fingerprints(parts, source, digest, set(), [(entry, None)]))
+            # Two files for one object are laid over each other in their order: it has to be the same.
+            same = {'a.png': 'x', 'b.png': 'x'}
+            entry['inputFingerprint'] = input_fingerprint(items(['old/r/a.png', 'old/r/b.png', 'old/r/c.png'], same), source, digest, set())
+            self.assertNotIn(entry['inputFingerprint'], input_fingerprints(items(['1/r/b.png', '2/r/a.png', '3/r/c.png'], same), source, digest, set(), [(entry, None)]))
+
     def test_disabled_mod_removes_only_its_bundle(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
             root = Path(directory)

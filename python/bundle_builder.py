@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
 from functools import lru_cache
+from itertools import chain, permutations
 from pathlib import Path, PurePosixPath
 
 import UnityPy
@@ -431,9 +432,11 @@ def input_fingerprints(items, source, hash_file, approved_pairs, previous=()):
     current = fingerprint(relevant), fingerprint(sorted(approved_pairs))
     if not inputs or relevant or not previous:
         return current
-    # An AB split changes only the deployment's top-level Mod ID. Verify
-    # the old fingerprint again using the *current* ordered targets and
-    # bytes. Ambiguous relative paths and conflict approvals never qualify.
+    # Filing a package differently changes only the deployment's top-level Mod
+    # IDs: one package can become several, each with some of its files. Verify
+    # the old fingerprint again using the *current* targets and bytes, in their
+    # order now and in those the packages can have had. Files of distinct targets
+    # do not depend on it. Ambiguous relative paths and conflict approvals never qualify.
     tails = [name.partition('/')[2] for name, _, _ in inputs]
     if not all(tails) or len(set(tails)) != len(inputs):
         return current
@@ -447,7 +450,13 @@ def input_fingerprints(items, source, hash_file, approved_pairs, previous=()):
         if prior.keys() != set(tails):
             continue
         renamed = [(prior[tail], key, digest) for tail, (_, key, digest) in zip(tails, inputs)]
-        if fingerprint([], renamed) == entry.get('inputFingerprint'):
+        orders = [renamed]
+        packages = {}
+        for row in sorted(renamed):
+            packages.setdefault(row[0].partition('/')[0], []).append(row)
+        if len(packages) <= 5 and len({key for _, key, _ in renamed}) == len(renamed):
+            orders = chain(orders, ([row for rows in order for row in rows] for order in permutations(packages.values())))
+        if any(fingerprint([], rows) == entry.get('inputFingerprint') for rows in orders):
             return (*current, entry['inputFingerprint'])
     return current
 
