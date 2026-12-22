@@ -460,6 +460,9 @@ def export_selected(request, plans, payloads, requires_selection=False, *, sourc
 
 
 def run(request, *, payload_sink=None):
+    if request.get("action") == "group-previews":
+        import preview_groups
+        return preview_groups.group(request)
     if request.get("action") == "compare-parts":
         import compare_parts
         return compare_parts.run(request)

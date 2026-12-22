@@ -262,34 +262,33 @@ def build_one(task):
     labels = {identity(r['object']): r['target'] for r in records}
     pages = model_pages(records, winners, identity)
     rule = task.get('quality', True)
-    def compatible_page(target):
+    def reference_scripts(target):
         name = target.lower()
         if not name.startswith(('front_', 'back_', 'build_')) or name[:-4] not in pages:
             return False
         if by_target[target].get('alphaObject') or by_target[target].get('alphaAmbiguous'):
             return False
+        scripts = {}
         for ext in ('.atlas', '.skel'):
             rec = by_target.get(target[:-4] + ext)
             if not rec:
                 return False
             override = winners.get(identity(rec['object']))
-            if override:
-                script = rec['object'].read().m_Script
-                original_bytes = script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
-                if override[1].read_bytes() != original_bytes:
-                    return False
-        return True
+            script = rec['object'].read().m_Script
+            original_bytes = script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
+            scripts[ext] = (override[1].read_bytes() if override else original_bytes, original_bytes)
+        return scripts
 
     # Compare against pristine scripts before saving any replacement object.
-    guided = {r['target'] for r, _ in winners.values() if r['kind'] == 'texture'
-              and page_enabled(rule, r['target']) and compatible_page(r['target'])}
+    guided = {r['target']: scripts for r, _ in winners.values() if r['kind'] == 'texture'
+              and page_enabled(rule, r['target']) and (scripts := reference_scripts(r['target']))}
     def write_texture(obj, image, target, *, ready=False):
         oid = identity(obj)
         data = obj.read()
         enhanced = image
         if not ready and page_enabled(rule, target):
             if target in guided:
-                enhanced = pc_page(image, data, relative, target) or image
+                enhanced = pc_page(image, data, relative, target, guided[target]) or image
             if enhanced is image:
                 enhanced = enhanced_texture(image, data, target, pages, relative)
         signature = pixels(enhanced)
@@ -376,7 +375,7 @@ def build_one(task):
     replacement = 'bundles/' + relative
     place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
-            "textureLayout": 6, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "textureLayout": 7, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -748,12 +747,14 @@ def _build(request, hashes, pool):
                 model = any(name.lower().startswith(('front_', 'back_', 'build_')) and name.lower().endswith('.png')
                             for name in entry.get('resources', []))
                 if (entry.get('quality', True) != quality(relative) or bool(entry.get('originalHD')) != original_hd(relative) or
-                        (layout not in (3, 4, 5, 6) and affected_pages) or (layout == 3 and split_chibi) or
-                        (layout != 6 and model and any(page_enabled(entry.get('quality', True), n)
+                        (layout not in (3, 4, 5, 6, 7) and affected_pages) or (layout == 3 and split_chibi) or
+                        (layout != 7 and model and (layout != 6 or any(
+                            i['key'].startswith(('front_', 'back_', 'build_')) and i['key'].endswith(('.skel', '.atlas'))
+                            for i in items)) and any(page_enabled(entry.get('quality', True), n)
                          for n in entry['resources'] if n.lower().startswith(('front_', 'back_', 'build_')) and n.lower().endswith('.png'))) or
                         (layout in (3, 4) and model and items)):
                     cached = None
-            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4, 5, 6)
+            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4, 5, 6, 7)
                     and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
                 # A v1 build did not extract embedded alpha for split game
                 # materials. Inspect the original once, keep unaffected outputs.

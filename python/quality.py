@@ -178,13 +178,21 @@ def can_reference(size, other):
             and abs(x*h - y*w) <= 2*max(x, y))
 
 
-def pc_page(image, texture, logical, name):
-    """The caller verifies the Spine atlas before providing its PC texture."""
-    if not can_reference(image.size, (texture.m_Width, texture.m_Height)):
+def pc_page(image, texture, logical, name, scripts):
+    """Use whole-page correspondence only when both original scripts match."""
+    size = texture.m_Width, texture.m_Height
+    if not (64 <= min(image.size) and max(image.size) <= 1024 and max(size) <= 2048
+            and all(y>x for x,y in zip(image.size, size))):
         return None
     from worker import texture_picture
     import stock
     reference = texture_picture(texture).convert('RGBA')
+    if any(src != ref for src, ref in scripts.values()):
+        import atlas_reference
+        try:
+            return atlas_reference.restore(image, reference, scripts)
+        except (ValueError, KeyError, IndexError, UnicodeError, TypeError, OverflowError):
+            return None
     pristine = stock.matches(logical, name, stock.pixels(image))
     return guided_page(image, reference, not has_straight_alpha(image), pristine)
 

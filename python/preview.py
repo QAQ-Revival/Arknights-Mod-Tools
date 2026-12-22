@@ -1073,11 +1073,15 @@ class Contents:
                 record = records.get(stem + '.png')
                 if not record or record.get('alphaObject') or record.get('alphaAmbiguous'):
                     return None
+                if len(parts['atlases']) != 1:
+                    return None
+                scripts = {}
                 for suffix, asset in (('.skel', parts['skeleton']), ('.atlas', parts['atlases'][0][0])):
                     source = records.get(stem + suffix)
-                    if not source or asset.data() != Resource('', relative, obj=source['object']).data():
+                    if not source:
                         return None
-                return pc_page(picture, record['object'].read(), logical_path(relative), record['target'])
+                    scripts[suffix] = asset.data(), Resource('', relative, obj=source['object']).data()
+                return pc_page(picture, record['object'].read(), logical_path(relative), record['target'], scripts)
         except (ValueError, OSError, KeyError):
             return None
 
