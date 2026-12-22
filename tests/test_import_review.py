@@ -60,6 +60,23 @@ class ImportReview(unittest.TestCase):
         Image.new('RGBA',(192,192),'navy').save(Path(b['source'])/'front_char_123_test.png')
         self.assertEqual(self.review(a,b,kind='battle')['status'],'similar')
 
+    def test_each_expression_and_entry_animation_must_match(self):
+        for kind, names in [('story', ['avg_test__texture_body.png','avg_test__texture_face.png']),
+                            ('dynamic', ['dyn_illust_test.png','dyn_illust_test_start.png'])]:
+            a,b = [self.version('navy','blue') for _ in range(2)]
+            for version in (a,b):
+                for binding, name in zip(version['bindings'],names):
+                    binding['target'] = name
+            path = Path(b['source'])/b['bindings'][1]['file']
+            with Image.open(path) as img:
+                near=img.convert('RGBA')
+            near.putalpha(254)
+            near.save(path)
+            self.assertEqual(self.review(a,b,kind=kind)['status'],'similar')
+            near.paste('red',(20,20,28,28))
+            near.save(path)
+            self.assertEqual(self.review(a,b,kind=kind)['status'],'new')
+
     def test_manifest_counts_prefabs_and_each_stage_without_extra_materials(self):
         import pc_layout
         manifest = {'chararts/char_123_test.ab':('', ['illust_char_123_test_1.prefab',

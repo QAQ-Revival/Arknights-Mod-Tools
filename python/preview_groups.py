@@ -25,16 +25,22 @@ def _sources(version, kind):
             return None
         items[name] = checked_file(root, binding['file'])
     pairs = companions([dict(key=k, file=p, bundle='same') for k,p in items.items()])
+    if kind == 'story':
+        # A matching body must not hide an edited expression or a second outfit.
+        main = sorted(k for k in items if k.endswith('.png') and not k.endswith('[alpha].png'))
+        if not main or len(items) != len(main) + len(pairs):
+            return None
+        return (tuple(main), ()), [(items[k], pairs.get(items[k])) for k in main]
     prefixes = dict(illustration=('char_',), dynamic=('dyn_illust_',), battle=('front_', 'back_'), base=('build_',))[kind]
     main = sorted(k for k in items if k.startswith(prefixes) and k.endswith('.png') and
                   '__texture_' not in k and not k.endswith('[alpha].png') and
                   not (kind == 'illustration' and k.endswith('b.png')))
-    if not main or len(main)>2 or (kind != 'battle' and len(main)!=1):
+    if not main or (kind != 'dynamic' and len(main) > (2 if kind == 'battle' else 1)):
         return None
     if any('__page' in k or '__atlas' in k for k in items):
         return None
     scripts = tuple((k, _signature(items[k])) for k in sorted(items)
-                    if k.startswith(prefixes) and k.endswith(('.skel', '.atlas', '.json')))
+                    if (kind == 'dynamic' or k.startswith(prefixes)) and k.endswith(('.skel', '.atlas', '.json')))
     # Auxiliary portraits, effects and low-resolution copies are deliberately
     # retained as selectable alternatives even if the main drawing is equal.
     return (tuple(main), scripts), [(items[k],pairs.get(items[k])) for k in main]
@@ -52,6 +58,50 @@ def _page(info):
 
 def _mean(hist):
     return sum(i*n for i,n in enumerate(hist))/sum(hist)
+
+
+def _tiles(a, b, limits):
+    for size, limit in limits:
+        if min(a.size)<size:
+            return False
+        # A second grid catches edits straddling a tile boundary.
+        for dx,dy in {(0,0), (size//2,size//2), (a.width%size,a.height%size)}:
+            box = (dx,dy,a.width-(a.width-dx)%size,a.height-(a.height-dy)%size)
+            if box[2]<=dx or box[3]<=dy:
+                continue
+            diff=C.difference(a.reduce(size,box),b.reduce(size,box))
+            if max(hi for lo,hi in diff.getextrema()) > limit:
+                return False
+    return True
+
+
+def _contours(a, b, cover, alpha, hist):
+    # Split masks can expand a shadow or trim the edge of an illustration.
+    # Require distributed noise, and test the opaque drawing independently.
+    count = a.width*a.height
+    mean = _mean(hist)
+    if not (.25 < mean <= 4.5) or sum(hist[33:])>.03*count or sum(hist[96:])>.0015*count:
+        return False
+    if alpha.reduce(32).getextrema()[1]>90 or alpha.reduce(64).getextrema()[1]>55:
+        return False
+    shifted = mean>3.2 or sum(hist[121:])>0
+    if shifted:
+        # Only allow larger signed errors for a consistent subpixel shift.
+        # Random texture noise gets worse in both directions.
+        def error(dx,dy):
+            return _mean(_max_rgb(C.difference(C.offset(a,dx,dy),b)).histogram())
+        if not any(error(dx,dy)<mean*.96 and error(-dx,-dy)>mean*1.3
+                   for dx,dy in ((1,0),(-1,0),(0,1),(0,-1))):
+            return False
+    outer = (78,46,38,30,20) if shifted else (54,48,28,15,8)
+    inner = (74,42,24,14,8) if shifted else (38,18,10,6,5)
+    sizes = (4,8,16,32,64)
+    if not _tiles(a,b,zip(sizes,outer)):
+        return False
+    opaque = cover.point(lambda v:255 if v>210 else 0)
+    if opaque.getchannel(0).histogram()[255] < count*.08:
+        return False
+    return _tiles(C.multiply(a,opaque),C.multiply(b,opaque),zip(sizes,inner))
 
 
 def _match(x, y, same_mask, model):
@@ -75,13 +125,18 @@ def _match(x, y, same_mask, model):
     if resized and alpha_peak > 128:
         return None
     shape = alpha_peak > 50
-    if shape and (not (same_mask or resized) or model or sum(ah[96:]) > .004*count):
+    contour = shape and not (same_mask or resized)
+    if shape and (model or sum(ah[96:]) > .004*count):
+        return None
+    if contour and (min(x.size)<1024 or not .002*count<sum(ah[33:])<.04*count):
         return None
     cover = C.darker(ax,ay).convert('RGB')
     # Compare visible colours separately from the contour. Opposite signs
     # around a compressed stroke cancel, a local repaint stays visible.
     a,b = [C.multiply(im.convert('RGB'),cover) for im in (x,y)]
     hist = _max_rgb(C.difference(a,b)).histogram()
+    if contour:
+        return 'coverage' if _contours(a,b,cover,alpha,hist) else None
     peak = max(i for i,n in enumerate(hist) if n)
     mean = _mean(hist)
     # Re-encoding a detailed image can raise the mean even when the
@@ -91,7 +146,8 @@ def _match(x, y, same_mask, model):
     # Resampled linework produces hard colour changes on both sides of a
     # stroke. Only call it similar when the signed drift decays at all scales.
     resampled = resized and not model and min(x.size)>=512 and mean<=7 and sum(hist[96:])<=.005*count
-    if noisy and not resampled and (model or mean > 4 or peak > 145 or sum(hist[33:]) > .006*count or shape):
+    sprite = model and not resized and min(x.size)>=128 and .2<_mean(ah)<2 and alpha_peak<=20 and mean<3 and peak<100
+    if noisy and not (resampled or sprite) and (model or mean > 4 or peak > 145 or sum(hist[33:]) > .006*count or shape):
         return None
     if (sum(hist[33:])>(.04 if resampled else .015)*count or
             (count-hist[0]<max(32,count//500) and peak>3) or
@@ -100,20 +156,12 @@ def _match(x, y, same_mask, model):
     if peak<=2 and not sum(ah[3:]):
         return 'near'
     limits = ((16,7),(32,4),(8,13),(4,34)) if noisy else ((16,8),(32,5),(8,16),(4,43))
+    if sprite:
+        limits = ((16,11),(32,7),(8,18),(4,43))
     if resampled:
         limits = ((64,8),(32,13),(16,24),(8,50),(4,98))
-    for size, limit in limits:
-        if min(x.size)<size:
-            return None
-        for start in (0,size//2):
-            # Keep only complete tiles, but include right and bottom edges.
-            for dx,dy in ((start,start),) if start else ((0,0),(x.width%size,x.height%size)):
-                box = (dx,dy,x.width-(x.width-dx)%size,x.height-(x.height-dy)%size)
-                if box[2]<=dx or box[3]<=dy:
-                    continue
-                diff=C.difference(a.reduce(size,box),b.reduce(size,box))
-                if max(hi for lo,hi in diff.getextrema()) > (min(2,limit) if mean<.05 else limit):
-                    return None
+    if not _tiles(a,b,((size,min(2,limit) if mean<.05 else limit) for size,limit in limits)):
+        return None
     return 'resized' if resized else 'coverage' if shape else 'near'
 
 
@@ -146,11 +194,18 @@ def group(request):
                             rows[j]=None
                     continue
                 if base is None:
-                    base = [_page(p) for p in left[1]]
+                    base = [None] * len(left[1])
                 results = []
-                for image, (_,mask), candidate in zip(base,left[1],right[1]):
+                for n, (page, candidate) in enumerate(zip(left[1],right[1])):
+                    mask = page[1]
                     other = candidate[1]
                     same = bool(mask and other and _signature(mask[0])==_signature(other[0]))
+                    if (same or not (mask or other)) and _signature(page[0]) == _signature(candidate[0]):
+                        results.append('same')
+                        continue
+                    image = base[n] or _page(page)
+                    if len(base)<=2:
+                        base[n] = image
                     match = _match(image, _page(candidate), same, kind in ('battle','base'))
                     if match is None:
                         break

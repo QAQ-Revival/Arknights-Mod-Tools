@@ -10,6 +10,14 @@ import atlas_reference
 
 
 class PreviewGroups(unittest.TestCase):
+    def test_mask_fringe_does_not_hide_local_repaint(self):
+        a = Image.new('RGBA',(1024,1024),(90,80,60,255))
+        b = Image.new('RGBA',a.size,(91,81,60,255))
+        b.paste((91,81,60,170),(0,0,10,1024))
+        self.assertEqual(preview_groups._match(a,b,False,False),'coverage')
+        b.paste((150,96,20,255),(440,520,448,528))
+        self.assertIsNone(preview_groups._match(a,b,False,False))
+
     def test_detailed_paintings_with_more_quantisation_noise(self):
         original = Image.new('RGBA', (256,256), (94,113,205,255))
         compressed = original.copy()

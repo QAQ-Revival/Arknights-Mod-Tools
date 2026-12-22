@@ -140,7 +140,7 @@ def run(request):
             return dict(success=True, status='identical', origin='pc')
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         records = {}
-    if kind in ('illustration','dynamic','base','battle'):
+    if kind in ('illustration','dynamic','base','battle','story'):
         source = previews._sources(incoming, kind)
         for index, peer in enumerate(others):
             try:
