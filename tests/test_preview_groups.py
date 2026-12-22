@@ -10,6 +10,15 @@ import atlas_reference
 
 
 class PreviewGroups(unittest.TestCase):
+    def test_detailed_paintings_with_more_quantisation_noise(self):
+        original = Image.new('RGBA', (256,256), (94,113,205,255))
+        compressed = original.copy()
+        compressed.putdata([(97 if i%2 else 91, 113, 205, 255) for i in range(256*256)])
+        self.assertEqual(preview_groups._match(original,compressed,False,False), 'near')
+        self.assertIsNone(preview_groups._match(original,compressed,False,True))
+        compressed.paste((122,101,210,255),(125,123,135,133))
+        self.assertIsNone(preview_groups._match(original,compressed,False,False))
+
     def test_fold_visible_colour_but_keep_tiny_repair_and_animation(self):
         with tempfile.TemporaryDirectory() as folder:
             def version(index, image, script):

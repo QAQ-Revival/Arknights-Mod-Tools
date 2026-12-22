@@ -79,13 +79,20 @@ def _match(x, y, same_mask, model):
     hist = _max_rgb(C.difference(a,b)).histogram()
     peak = max(i for i,n in enumerate(hist) if n)
     mean = _mean(hist)
-    if (mean>2.8 or sum(hist[33:])>.015*count or
+    # Re-encoding a detailed image can raise the mean even when the
+    # signed errors cancel within every small patch. Only admit that
+    # extra noise with tighter peak, coverage and local-drift limits.
+    noisy = mean > 2.8
+    if noisy and (model or mean > 4 or peak > 145 or sum(hist[33:]) > .006*count or shape):
+        return None
+    if (sum(hist[33:])>.015*count or
             (count-hist[0]<max(32,count//500) and peak>3) or
             (peak>48 and sum(hist[33:])<=8)):
         return None
     if peak<=2 and not sum(ah[3:]):
         return 'near'
-    for size, limit in ((16,8),(32,5),(8,16),(4,43)):
+    limits = ((16,7),(32,4),(8,13),(4,34)) if noisy else ((16,8),(32,5),(8,16),(4,43))
+    for size, limit in limits:
         if min(x.size)<size:
             return None
         for start in (0,size//2):
