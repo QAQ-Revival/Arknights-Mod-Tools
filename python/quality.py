@@ -1,5 +1,53 @@
 """Bounded spatial reconstruction for colour textures, never masks or data maps in isolation."""
+import re
 from PIL import Image, ImageChops, ImageFilter
+
+
+def bundle_quality(settings, path):
+    """Return only the switches capable of affecting this particular AB."""
+    logical = path.lower()
+    operator = re.search(r'char_\d+_[a-z0-9]+', logical)
+    if settings.get('enabled') is False or (operator and operator[0] in settings.get('disabledOperators', ())):
+        return False
+    exclusions = []
+    for key in settings.get('disabledParts', ()):
+        owner, _, part = key.partition('::')
+        if owner != logical:
+            continue
+        if not part or logical.startswith('arts/dynchars/'):
+            return False
+        exclusions.append(part)
+    return sorted(exclusions) or True
+
+
+def page_enabled(rule, target):
+    if isinstance(rule, bool):
+        return rule
+    name = re.sub(r'\.(?:png|atlas|skel|json)$', '', target.lower())
+    name = re.sub(r'(?:\[alph[ae]\]|_alpha)$', '', name)
+    name = re.sub(r'(?:__atlas\d+)?__page\d+$|__atlas\d+$', '', name)
+    name = name.split('__texture_')[-1]
+    role = 'illustration'
+    model = re.match(r'^(front|back|build)_(.+)$', name)
+    if model:
+        role = 'base' if model[1] == 'build' else 'battle'
+        name = model[2]
+    else:
+        name = re.sub(r'^(?:sp_)?illust_', '', name)
+        name = re.sub(r'_spb?$|(?<=\d)b$', '', name)
+    def token(text):
+        return text.replace('#', '_').replace('@', '_')
+    for item in rule:
+        kind, _, outfit = item.partition('::')
+        if kind != role:
+            continue
+        # Default models sometimes reuse the internal name of another
+        # operator. Their owning chararts AB still determines the switch.
+        if model and re.fullmatch(r'char_\d+_[a-z0-9]+', outfit):
+            return False
+        if token(outfit) == token(name):
+            return False
+    return True
 
 
 def spine_size(size):
@@ -96,6 +144,62 @@ def reconstruct(image, size, *, premultiplied=False, split=False):
     coverage = detail(alpha)
     channels = [ImageChops.darker(c, coverage) for c in colour.split()]
     result = Image.merge('RGBA' if premultiplied else 'RGBa', (*channels, coverage))
+    return result.convert('RGBA')
+
+
+def can_reference(size, other):
+    """A reference must provide finer texels on the same normalised grid."""
+    w, h = size
+    x, y = other
+    return (64 <= min(w, h) and max(w, h) <= 1024 and max(x, y) <= 2048 and x > w and y > h
+            and abs(x*h - y*w) <= 2*max(x, y))
+
+
+def pc_page(image, texture, logical, name):
+    """The caller verifies the Spine atlas before providing its PC texture."""
+    if not can_reference(image.size, (texture.m_Width, texture.m_Height)):
+        return None
+    from worker import texture_picture
+    import stock
+    reference = texture_picture(texture).convert('RGBA')
+    pristine = stock.matches(logical, name, stock.pixels(image))
+    return guided_page(image, reference, not has_straight_alpha(image), pristine)
+
+
+def guided_page(image, reference, premultiplied, pristine=False):
+    """Use a verified high-resolution counterpart for unchanged data. When
+    the Mod differs, preserve its colour and transfer only the missing high
+    frequencies, excluding changed neighbourhoods and incompatible layouts."""
+    if not can_reference(image.size, reference.size) or has_straight_alpha(reference) == premultiplied:
+        return None
+    if pristine:
+        return reference
+    def visible(im):
+        return im if premultiplied else Image.frombytes('RGBA', im.size, im.convert('RGBa').tobytes())
+    def resize(im, size):
+        return Image.merge('RGBA', [channel.resize(size, Image.Resampling.LANCZOS) for channel in im.split()])
+    original = visible(reference)
+    src = visible(image)
+    reduced = resize(original, src.size)
+    # Compare before sharpening to avoid injecting the original contours
+    # into a moved or redrawn attachment. Protect both sides of each edit.
+    diff = ImageChops.difference(src, reduced)
+    planes = diff.split()
+    delta = ImageChops.lighter(ImageChops.lighter(*planes[:2]), ImageChops.lighter(*planes[2:]))
+    if sum(delta.histogram()[44:]) > src.width * src.height * .08:
+        return None
+    region = delta.filter(ImageFilter.BoxBlur(1)).point(lambda d: min(255, max(0, (d - 8)*14)))
+    edits = ImageChops.lighter(region, delta.point(lambda d: 255 if d >= 44 else 0))
+    protected = edits.filter(ImageFilter.MaxFilter(5)).resize(original.size, Image.Resampling.BILINEAR)
+    # Bound the detail residual, never blend the PC colours into the Mod.
+    base = visible(reconstruct(image, original.size, premultiplied=premultiplied))
+    high = ImageChops.subtract(original, resize(reduced, original.size), offset=128)
+    high = high.point([max(100, min(156, v)) for v in range(256)] * 4)
+    detailed = ImageChops.add(base, high, offset=-128)
+    result = Image.composite(base, detailed, protected)
+    a = result.getchannel('A')
+    result = Image.merge('RGBA' if premultiplied else 'RGBa',
+                         (*[ImageChops.darker(c, a) for c in result.split()[:3]], a))
     return result.convert('RGBA')
 
 

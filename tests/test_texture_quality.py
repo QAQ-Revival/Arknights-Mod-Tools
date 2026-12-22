@@ -13,6 +13,31 @@ import bundle_builder
 
 
 class TextureQuality(unittest.TestCase):
+    def test_rules_distinguish_skin_stage_and_both_facings(self):
+        bundle = 'skinpack/char_4163_rosesa.ab'
+        other = 'chararts/char_4163_rosesa.ab'
+        skin = 'char_4163_rosesa_game#7'
+        p = {'disabledParts': [bundle + '::battle::' + skin, other + '::illustration::char_4163_rosesa_2']}
+        rule = quality.bundle_quality(p, bundle)
+        for prefix in ('front_', 'back_'):
+            self.assertFalse(quality.page_enabled(rule, prefix + skin + '[alpha].png'))
+            self.assertTrue(quality.page_enabled(rule, prefix + 'char_4163_rosesa_summer#2.png'))
+        self.assertTrue(quality.page_enabled(rule, 'build_' + skin + '.png'))
+        self.assertFalse(quality.page_enabled(quality.bundle_quality(p, other), 'illust_char_4163_rosesa_2b.png'))
+        self.assertTrue(quality.page_enabled(quality.bundle_quality(p, other), 'illust_char_4163_rosesa_1.png'))
+        self.assertFalse(quality.bundle_quality({'disabledOperators': ['char_4163_rosesa']}, bundle))
+        self.assertFalse(quality.bundle_quality({'enabled': False}, bundle))
+
+    def test_reference_reuses_verified_original_and_keeps_local_repainting(self):
+        ref = Image.new('RGBA', (256, 256), (30, 70, 200, 255))
+        ref.paste('white', (120, 120, 130, 130))
+        low = ref.resize((128, 128))
+        self.assertIs(quality.guided_page(low, ref, True, True), ref)
+        low.paste('red', (48, 48, 80, 80))
+        result = quality.guided_page(low, ref, True)
+        self.assertEqual(result.getpixel((124, 124)), (255, 0, 0, 255))
+        self.assertIsNone(quality.guided_page(ref, low, True))
+
     def test_split_pma_stays_neutral_when_two_same_coloured_parts_overlap(self):
         fill = (194, 160, 110)
         image = Image.new('RGBA', (96, 96))

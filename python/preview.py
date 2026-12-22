@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 
 import fsb5
 import spine
-from quality import art_size, has_straight_alpha, reconstruct, spine_size
+from quality import art_size, has_straight_alpha, pc_page, reconstruct, spine_size
 from texture_pairs import ART_MASK, scaled, use_mask
 from pc_layout import bundle_assets
 from pc_layout import CHARACTER, _current_file, _listed, checked_file, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path, requested_bundles
@@ -490,6 +490,7 @@ def theme_art(file, stamp):
 
 class Contents:
     def __init__(self, request):
+        self.enhance = request.get('enhance') is not False
         self.roots = game_roots(request.get('gamePath'))
         self.items = []
         self.makers = {}
@@ -846,7 +847,7 @@ class Contents:
             # A loose dynamic illustration is framed like the game bundle it replaces.
             if framing is None and item['role'] == 'dynamic' and bundle and self.roots:
                 framing = self.game_view(label, bundle)
-            return self.write_model(out, complete, framing, item['role'])
+            return self.write_model(out, complete, framing, item['role'], bundle)
         self.add(item, make)
 
     def game_view(self, label, bundle):
@@ -1015,7 +1016,7 @@ class Contents:
 
     def write_picture(self, out, resource):
         art = resource.name.lower().startswith(('illust_', 'avg_', 'bg_', 'cg_')) or (resource.bundle or '').startswith(('avg/imgs/', 'arts/ui/namecardskin/'))
-        width, height = resource.write_png(out / 'image.png', enhance=art)
+        width, height = resource.write_png(out / 'image.png', enhance=self.enhance and art)
         return {'image': 'image.png', 'width': width, 'height': height}
 
     def write_object_picture(self, out, obj):
@@ -1029,7 +1030,8 @@ class Contents:
             if data.m_Width * data.m_Height > MAX_PIXELS:
                 raise ValueError('Texture is too large')
             picture = texture_picture(data).convert('RGBA')
-        picture = reconstruct(picture, art_size(picture.size))
+        if self.enhance:
+            picture = reconstruct(picture, art_size(picture.size))
         save_png(picture, out / 'image.png')
         return {'image': 'image.png', 'width': picture.width, 'height': picture.height}
 
@@ -1053,7 +1055,27 @@ class Contents:
                              'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}})
         return {'variants': variants}
 
-    def write_model(self, out, parts, view, model_role):
+    def reference_page(self, bundle, texture, parts, picture):
+        if (not self.roots or not bundle or not texture.file or texture.alpha or max(picture.size) > 1024
+                or not texture.name.lower().startswith(('front_', 'back_', 'build_'))):
+            return None
+        try:
+            from worker import bundle_records
+            for relative, file in requested_bundles(self.roots, [bundle]):
+                records = {r['target'].lower(): r for r in bundle_records(file)[0]}
+                stem = texture.name.lower().removesuffix('.png')
+                record = records.get(stem + '.png')
+                if not record or record.get('alphaObject') or record.get('alphaAmbiguous'):
+                    return None
+                for suffix, asset in (('.skel', parts['skeleton']), ('.atlas', parts['atlases'][0][0])):
+                    source = records.get(stem + suffix)
+                    if not source or asset.data() != Resource('', relative, obj=source['object']).data():
+                        return None
+                return pc_page(picture, record['object'].read(), logical_path(relative), record['target'])
+        except (ValueError, OSError, KeyError):
+            return None
+
+    def write_model(self, out, parts, view, model_role, bundle=None):
         skeleton = skeleton_data(parts['skeleton'])
         pages, regions = [], []
         for atlas, textures in parts['atlases']:
@@ -1067,7 +1089,11 @@ class Contents:
                 name = f'page{base + index + 1}.png'
                 # Keep the atlas dimensions below in the source coordinate space.
                 split = textures[index].alpha is not None and model_role in ('front', 'back', 'battle', 'build')
-                save_png(reconstruct(picture, spine_size(picture.size), premultiplied=not straight, split=split), out / name)
+                rendered = picture
+                if self.enhance:
+                    rendered = self.reference_page(bundle, textures[index], parts, picture) or reconstruct(
+                        picture, spine_size(picture.size), premultiplied=not straight, split=split)
+                save_png(rendered, out / name)
                 pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
             for region in description['regions']:
                 regions.append({**region, 'page': region['page'] + base})

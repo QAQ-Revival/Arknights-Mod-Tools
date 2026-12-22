@@ -16,7 +16,7 @@ import UnityPy
 from PIL import Image
 from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
-from quality import art_size, has_straight_alpha, reconstruct, spine_size
+from quality import art_size, bundle_quality, has_straight_alpha, page_enabled, pc_page, reconstruct, spine_size
 from texture_pairs import companions, read_rgba, scaled, stock_effect, use_mask
 from file_hashes import FileHashes
 from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, game_version, read_bindings, relative_path, relocations
@@ -259,10 +259,37 @@ def build_one(task):
     expected = {}
     labels = {identity(r['object']): r['target'] for r in records}
     pages = model_pages(records, winners, identity)
+    rule = task.get('quality', True)
+    def compatible_page(target):
+        name = target.lower()
+        if not name.startswith(('front_', 'back_', 'build_')) or name[:-4] not in pages:
+            return False
+        if by_target[target].get('alphaObject') or by_target[target].get('alphaAmbiguous'):
+            return False
+        for ext in ('.atlas', '.skel'):
+            rec = by_target.get(target[:-4] + ext)
+            if not rec:
+                return False
+            override = winners.get(identity(rec['object']))
+            if override:
+                script = rec['object'].read().m_Script
+                original_bytes = script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
+                if override[1].read_bytes() != original_bytes:
+                    return False
+        return True
+
+    # Compare against pristine scripts before saving any replacement object.
+    guided = {r['target'] for r, _ in winners.values() if r['kind'] == 'texture'
+              and page_enabled(rule, r['target']) and compatible_page(r['target'])}
     def write_texture(obj, image, target, *, ready=False):
         oid = identity(obj)
         data = obj.read()
-        enhanced = image if ready else enhanced_texture(image, data, target, pages, relative)
+        enhanced = image
+        if not ready and page_enabled(rule, target):
+            if target in guided:
+                enhanced = pc_page(image, data, relative, target) or image
+            if enhanced is image:
+                enhanced = enhanced_texture(image, data, target, pages, relative)
         signature = pixels(enhanced)
         if oid in expected and expected[oid] != signature:
             raise ValueError('Conflicting separate alpha for ' + target)
@@ -275,7 +302,7 @@ def build_one(task):
     def write_pair(rec, image, mask):
         target = rec['target']
         alpha = rec.get('alphaObject')
-        if (not alpha or not rec.get('alphaTransformCompatible', True) or rec.get('alphaAmbiguous')
+        if (not alpha or not page_enabled(rule, target) or not rec.get('alphaTransformCompatible', True) or rec.get('alphaAmbiguous')
                 or not target.lower().startswith(('front_', 'back_', 'build_'))
                 or target.lower().removesuffix('.png') not in pages):
             return False
@@ -308,7 +335,7 @@ def build_one(task):
         from worker import texture_picture
         for rec in records:
             obj, target = rec['object'], rec['target']
-            if rec['kind'] != 'texture' or identity(obj) in expected:
+            if rec['kind'] != 'texture' or identity(obj) in expected or not page_enabled(rule, target):
                 continue
             if target.lower().removesuffix('.png').removesuffix('[alpha]') not in pages:
                 continue
@@ -347,7 +374,7 @@ def build_one(task):
     replacement = 'bundles/' + relative
     place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
-            "textureLayout": 4, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "textureLayout": 5, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -620,8 +647,14 @@ def _build(request, hashes, pool):
             raise ValueError('Too many bundles in a single patch')
 
     names_read = {}
+    settings = request.get('quality') or {}
+    @lru_cache(maxsize=None)
+    def quality(relative):
+        return bundle_quality(settings, relative)
+
     def original_hd(relative):
-        return request.get('originalHD') is True and relative.lower().startswith(('chararts/char_', 'skinpack/char_'))
+        return (request.get('originalHD') is True and relative.lower().startswith(('chararts/char_', 'skinpack/char_'))
+                and quality(relative) is not False)
 
     def plan(resources):
         """Which bundles to rebuild, reuse or remove for these resources, and
@@ -702,10 +735,13 @@ def _build(request, hashes, pool):
                 split_chibi = any(name.lower().startswith(('front_', 'back_', 'build_')) and name.lower().endswith('[alpha].png')
                                   for name in entry.get('resources', []))
                 layout = entry.get('textureLayout')
-                if (bool(entry.get('originalHD')) != original_hd(relative) or
-                        (layout not in (3, 4) and affected_pages) or (layout == 3 and split_chibi)):
+                model = any(name.lower().startswith(('front_', 'back_', 'build_')) and name.lower().endswith('.png')
+                            for name in entry.get('resources', []))
+                if (entry.get('quality', True) != quality(relative) or bool(entry.get('originalHD')) != original_hd(relative) or
+                        (layout not in (3, 4, 5) and affected_pages) or (layout == 3 and split_chibi) or
+                        (layout in (3, 4) and model and items)):
                     cached = None
-            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4)
+            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4, 5)
                     and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
                 # A v1 build did not extract embedded alpha for split game
                 # materials. Inspect the original once, keep unaffected outputs.
@@ -831,7 +867,7 @@ def _build(request, hashes, pool):
         for relative, original, before_hash, targets in loaded:
             if hash_file(original) != before_hash:
                 raise ValueError('Game resources changed during preparation')
-            tasks.append({'relative': relative, 'originalHD': original_hd(relative), 'original': str(original), 'beforeHash': before_hash, 'source': str(source), 'stage': str(stage),
+            tasks.append({'relative': relative, 'quality': quality(relative), 'originalHD': original_hd(relative), 'original': str(original), 'beforeHash': before_hash, 'source': str(source), 'stage': str(stage),
                           'sourcePath': original.relative_to(game.parent).as_posix(), 'targets': [(target, str(file)) for target, file in targets],
                           'fileHashes': {str(file): hash_resource(file) for _, file in targets}, 'approvedPairs': approved_pairs,
                           'companions': {str(f): (str(pairs[f][0]), pairs[f][1]) for _, f in targets if f in pairs},
