@@ -22,7 +22,7 @@ def inventory(version):
         file = checked_file(root, row['file'])
         if name.endswith('.png'):
             with Image.open(file) as image:
-                if image.is_animated or image.width * image.height > 16_777_216:
+                if image.is_animated or image.width * image.height > 32_000_000:
                     raise ValueError('Unsupported texture')
                 result[name] = stock.pixels(image)
         else:
@@ -83,6 +83,10 @@ def similar(source, other, kind, records):
         (targets, peer_scripts), peers = other
         if targets != names:
             return None
+        if model and scripts != peer_scripts and scripts and peer_scripts:
+            import atlas_match
+            if atlas_match.compare(source, other):
+                return [[Image.open(peer[0]).size, Image.open(page[0]).size] for peer,page in zip(peers,pages)]
     else:
         peer_scripts = ()
     # Missing scripts inherit the matching game script. A different motion

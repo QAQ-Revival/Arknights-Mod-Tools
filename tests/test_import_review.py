@@ -54,3 +54,16 @@ class ImportReview(unittest.TestCase):
             self.assertEqual(self.review(self.version('red'))['status'],'identical')
             self.assertEqual(self.review(self.version((255,0,1,255)))['status'],'similar')
             self.assertEqual(self.review(self.version('red','green'))['status'],'similar')
+
+    def test_scaled_model_requires_a_decision(self):
+        a,b = [self.version('navy',script=b'same') for _ in range(2)]
+        Image.new('RGBA',(192,192),'navy').save(Path(b['source'])/'front_char_123_test.png')
+        self.assertEqual(self.review(a,b,kind='battle')['status'],'similar')
+
+    def test_manifest_counts_prefabs_and_each_stage_without_extra_materials(self):
+        import pc_layout
+        manifest = {'chararts/char_123_test.ab':('', ['illust_char_123_test_1.prefab',
+            'illust_char_123_test_1b.prefab','illust_char_123_test_1_material.mat','illust_char_123_test_1+.prefab',
+            'build_char_123_test.prefab','dyn/battle/prefabs/skins/character/char_123_test/defaultskin.prefab'])}
+        with patch.object(pc_layout,'bundle_assets',return_value=manifest):
+            self.assertEqual(len(pc_layout.operator_parts(None)['char_123_test']),4)

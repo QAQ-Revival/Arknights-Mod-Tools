@@ -460,6 +460,9 @@ def export_selected(request, plans, payloads, requires_selection=False, *, sourc
 
 
 def run(request, *, payload_sink=None):
+    if request.get("action") == "operator-parts":
+        from pc_layout import operator_parts
+        return {'success': True, 'operators': operator_parts(request['gamePath'])}
     if request.get("action") == "review-import":
         import import_review
         return import_review.run(request)

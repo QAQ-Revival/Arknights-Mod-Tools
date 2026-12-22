@@ -43,7 +43,7 @@ def _sources(version, kind):
 def _page(info):
     path, pair = info
     image = read_rgba(path)
-    if image.width*image.height > 16777216:
+    if image.width*image.height > 32_000_000:
         raise ValueError('Oversized preview')
     if pair and use_mask(image, pair[1]):
         image.putalpha(scaled(read_rgba(pair[0]).getchannel('R'), image.size))
@@ -55,8 +55,10 @@ def _mean(hist):
 
 
 def _match(x, y, same_mask, model):
+    resized = x.size != y.size
     if x.size != y.size:
-        if model or abs(x.width*y.height-y.width*x.height)>max(x.width,y.width) or not .94<=x.width/y.width<=1.064:
+        ratio = max(x.width/y.width,y.width/x.width)
+        if abs(x.width*y.height-y.width*x.height)>max(x.width,y.width) or ratio > (1.55 if model else 1.15):
             return None
         if x.width>y.width:
             x,y=y,x
@@ -69,8 +71,11 @@ def _match(x, y, same_mask, model):
     count = x.width*x.height
     if _mean(ah)>2.6 or (0 < count-ah[0] < 32 and sum(ah[8:])):
         return None
-    shape = alpha.reduce(8).getextrema()[1] > 50
-    if shape and (not same_mask or model or sum(ah[96:]) > .004*count):
+    alpha_peak = alpha.reduce(8).getextrema()[1]
+    if resized and alpha_peak > 128:
+        return None
+    shape = alpha_peak > 50
+    if shape and (not (same_mask or resized) or model or sum(ah[96:]) > .004*count):
         return None
     cover = C.darker(ax,ay).convert('RGB')
     # Compare visible colours separately from the contour. Opposite signs
@@ -83,15 +88,20 @@ def _match(x, y, same_mask, model):
     # signed errors cancel within every small patch. Only admit that
     # extra noise with tighter peak, coverage and local-drift limits.
     noisy = mean > 2.8
-    if noisy and (model or mean > 4 or peak > 145 or sum(hist[33:]) > .006*count or shape):
+    # Resampled linework produces hard colour changes on both sides of a
+    # stroke. Only call it similar when the signed drift decays at all scales.
+    resampled = resized and not model and min(x.size)>=512 and mean<=7 and sum(hist[96:])<=.005*count
+    if noisy and not resampled and (model or mean > 4 or peak > 145 or sum(hist[33:]) > .006*count or shape):
         return None
-    if (sum(hist[33:])>.015*count or
+    if (sum(hist[33:])>(.04 if resampled else .015)*count or
             (count-hist[0]<max(32,count//500) and peak>3) or
             (peak>48 and sum(hist[33:])<=8)):
         return None
     if peak<=2 and not sum(ah[3:]):
         return 'near'
     limits = ((16,7),(32,4),(8,13),(4,34)) if noisy else ((16,8),(32,5),(8,16),(4,43))
+    if resampled:
+        limits = ((64,8),(32,13),(16,24),(8,50),(4,98))
     for size, limit in limits:
         if min(x.size)<size:
             return None
@@ -104,7 +114,7 @@ def _match(x, y, same_mask, model):
                 diff=C.difference(a.reduce(size,box),b.reduce(size,box))
                 if max(hi for lo,hi in diff.getextrema()) > (min(2,limit) if mean<.05 else limit):
                     return None
-    return 'coverage' if shape else 'near'
+    return 'resized' if resized else 'coverage' if shape else 'near'
 
 
 def group(request):
@@ -124,9 +134,17 @@ def group(request):
         base = None
         for j in range(i+1,len(rows)):
             right = rows[j]
-            if not right or left[0] != right[0]:
+            if not right or left[0][0] != right[0][0]:
                 continue
             try:
+                if left[0] != right[0]:
+                    if kind in ('base','battle'):
+                        import atlas_match
+                        relation = atlas_match.compare(left, right)
+                        if relation:
+                            followers.append({'index':j,'match':'repacked','motion':relation})
+                            rows[j]=None
+                    continue
                 if base is None:
                     base = [_page(p) for p in left[1]]
                 results = []
@@ -138,9 +156,9 @@ def group(request):
                         break
                     results.append(match)
                 if len(results)==len(base):
-                    followers.append({'index':j,'match':max(results, key=('same','near','coverage').index)})
+                    followers.append({'index':j,'match':max(results, key=('same','near','resized','coverage').index)})
                     rows[j]=None
-            except (OSError,ValueError):
+            except (OSError,ValueError,KeyError,IndexError,TypeError):
                 continue
         if followers:
             groups.append({'base':i,'others':followers})

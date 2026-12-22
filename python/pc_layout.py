@@ -109,6 +109,43 @@ def bundle_assets(roots):
     return None
 
 
+def operator_parts(game_path):
+    """Index parts from the current manifest once, without unpacking any AB."""
+    assets = bundle_assets(game_roots(game_path)) or {}
+    result = {}
+    for bundle, (_, paths) in assets.items():
+        story = re.fullmatch(r'avg/characters/avg_(\d+_[a-z0-9]+)_.*\.ab', bundle)
+        if story:
+            result.setdefault('char_'+story[1], set()).add(bundle)
+            continue
+        match = re.fullmatch(r'(chararts|skinpack|arts/dynchars)/(char_\d+_[a-z0-9]+)(.*?)\.ab', bundle)
+        if not match:
+            continue
+        family, operator, suffix = match.groups()
+        parts = result.setdefault(operator, set())
+        if family == 'arts/dynchars':
+            parts.add(bundle+'::dynamic::'+operator+re.sub(r'_[12]$', '', suffix).replace('@','#'))
+            continue
+        for asset in paths:
+            if not asset.lower().endswith('.prefab'):
+                continue
+            name = asset.lower().rsplit('/', 1)[-1].removesuffix('.prefab').replace('@','#')
+            if name.startswith('illust_'):
+                role = 'illustration'
+                name = re.sub(r'(?<=\d)b$|_spb?$', '', name[7:])
+            elif name.startswith('build_'):
+                role, name = 'base', name[6:]
+            elif '/battle/prefabs/skins/character/' in asset.lower():
+                role = 'battle'
+            else:
+                continue
+            if family == 'chararts' and role != 'illustration':
+                name = operator
+            if name == operator or name.startswith(operator+'_'):
+                parts.add(bundle+'::'+role+'::'+name)
+    return {k: sorted(v) for k,v in result.items() if v}
+
+
 def earlier_bundle_assets(roots):
     """Asset paths by logical bundle from a manifest the game kept from before
     an update: the downloads that game_roots no longer uses."""
