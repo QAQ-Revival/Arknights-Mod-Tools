@@ -226,6 +226,11 @@ class LooseMod(unittest.TestCase):
             Image.new('RGB', (4, 4)).save(root / (name + '.png'))
         listing = preview.index({'source': str(root)})
         art = [i for i in listing['items'] if i.get('subject') == outfit]
+        self.assertEqual(len(listing['companions']), 2)
+        for copy in listing['companions']:
+            self.assertIn(copy['companionOf'], [i['id'] for i in art])
+            extracted = preview.extract({'source': str(root), 'output': str(self.output), 'items': [copy['id']]})
+            self.assertIn('image', extracted['results'][copy['id']])
         self.assertCountEqual([(i['category'], i.get('special', False)) for i in art],
                               [('illustration', False), ('illustration', True), ('dynamic', False), ('dynamic', True)])
         self.assertEqual(len(listing['items']), 5)

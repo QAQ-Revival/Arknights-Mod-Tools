@@ -1,5 +1,9 @@
 """Bounded spatial reconstruction for colour textures, never masks or data maps in isolation."""
+import ctypes
 import re
+import sys
+from functools import lru_cache
+from pathlib import Path
 from PIL import Image, ImageChops, ImageFilter
 
 
@@ -110,7 +114,21 @@ def repair_split_edges(rgba):
     return Image.merge('RGBA', (*fixed, alpha))
 
 
-def reconstruct(image, size, *, premultiplied=False, split=False):
+@lru_cache(maxsize=1)
+def _spine_kernel():
+    if getattr(sys, 'frozen', False):
+        dll = Path(sys._MEIPASS) / 'SpineScale.dll'
+    else:
+        dll = Path(__file__).resolve().parents[1] / 'build/native/SpineScale.dll'
+        if not dll.is_file():
+            return None  # Source-only tests without the native build.
+    func = ctypes.CDLL(str(dll)).scale_page
+    func.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    func.restype = ctypes.c_int
+    return func
+
+
+def reconstruct(image, size, *, premultiplied=False, split=False, chibi=False):
     """Interpolate on coverage-weighted channels. Cap overshoot against a
     bilinear reference so fine dark strokes do not acquire bright fringes."""
     split = split and max(image.size) <= 2048
@@ -119,6 +137,11 @@ def reconstruct(image, size, *, premultiplied=False, split=False):
     if image.size == size:
         return image
     rgba = image.convert('RGBA')
+    if (chibi or split) and size == spine_size(rgba.size) and (kernel := _spine_kernel()):
+        dest = ctypes.create_string_buffer(size[0]*size[1]*4)
+        if not kernel(rgba.tobytes(), dest, *rgba.size, int(premultiplied)):
+            raise ValueError('Sprite page reconstruction failed')
+        return Image.frombytes('RGBA', size, dest.raw)
     rgb = rgba.convert('RGB') if premultiplied else Image.merge('RGB', rgba.convert('RGBa').split()[:3])
     alpha = rgba.getchannel('A')
     def detail(channel):

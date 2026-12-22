@@ -197,7 +197,8 @@ def enhanced_texture(image, original, target, pages, relative):
     if name in pages:
         size = spine_size(image.size)
         if size != image.size:
-            return reconstruct(image, size, premultiplied=not has_straight_alpha(image))
+            return reconstruct(image, size, premultiplied=not has_straight_alpha(image),
+                               chibi=name.startswith(('front_', 'back_', 'build_')))
     elif name.startswith('illust_') or relative.lower().startswith(('avg/imgs/', 'avg/characters/', 'arts/ui/namecardskin/')):
         # Native sprite geometry can bind a subrectangle. Restore the PC plate
         # size only for proportional inputs and never expand beyond it.
@@ -374,7 +375,7 @@ def build_one(task):
     replacement = 'bundles/' + relative
     place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
-            "textureLayout": 5, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "textureLayout": 6, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -738,10 +739,12 @@ def _build(request, hashes, pool):
                 model = any(name.lower().startswith(('front_', 'back_', 'build_')) and name.lower().endswith('.png')
                             for name in entry.get('resources', []))
                 if (entry.get('quality', True) != quality(relative) or bool(entry.get('originalHD')) != original_hd(relative) or
-                        (layout not in (3, 4, 5) and affected_pages) or (layout == 3 and split_chibi) or
+                        (layout not in (3, 4, 5, 6) and affected_pages) or (layout == 3 and split_chibi) or
+                        (layout != 6 and model and any(page_enabled(entry.get('quality', True), n)
+                         for n in entry['resources'] if n.lower().startswith(('front_', 'back_', 'build_')) and n.lower().endswith('.png'))) or
                         (layout in (3, 4) and model and items)):
                     cached = None
-            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4, 5)
+            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4, 5, 6)
                     and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
                 # A v1 build did not extract embedded alpha for split game
                 # materials. Inspect the original once, keep unaffected outputs.

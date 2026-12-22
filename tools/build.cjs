@@ -35,17 +35,23 @@ const compilerEnv = { ...process.env };
 for (const line of output.split(/\r?\n/)) { const offset = line.indexOf('='); if (offset > 0) compilerEnv[line.slice(0, offset)] = line.slice(offset + 1); }
 const cl = (compilerEnv.Path || compilerEnv.PATH).split(';').map(dir => path.join(dir, 'cl.exe')).find(file => fs.existsSync(file));
 if (!cl) throw Error('MSVC compiler not found');
-const objects = path.join(build, 'native'); fresh(objects); fresh(path.join(dist, 'loader'));
+const objects = path.join(build, 'native');
+fs.mkdirSync(objects, { recursive: true });
+if (!process.argv.includes('--scale-only')) { fresh(objects); fresh(path.join(dist, 'loader')); }
 function compile(sources, extra) {
   const split = extra.indexOf('/link');
   return run(cl, ['/nologo', '/O2', '/MT', '/utf-8', '/DUNICODE', '/D_UNICODE', '/DWIN32_LEAN_AND_MEAN', '/DNOMINMAX', '/Fonative\\', ...(split < 0 ? extra : extra.slice(0, split)), ...sources, ...(split < 0 ? [] : extra.slice(split))], { cwd: build, env: compilerEnv });
 }
 // Relative source paths and /pathmap keep local build paths out of our binaries.
 const includes = ['/I../vendor/minhook/include', '/I../vendor/minhook/src', '/I../native', `/pathmap:${root}=/src`];
+const common = ['/std:c++20', '/EHsc', ...includes];
+const cnn = require('./spine-kernel.cjs');
+cnn.weights(build);
+compile(['../native/spine_scale.cpp'], [...common, '/I.', '/LD', '/Fenative/SpineScale.dll', '/link', '/Brepro']);
+if (process.argv.includes('--scale-only')) process.exit(0);
 const hookSources = ['buffer.c', 'hook.c', 'trampoline.c', 'hde/hde64.c'].map(file => '../vendor/minhook/src/' + file);
 compile(hookSources, [...includes, '/c']);
 const hookObjects = fs.readdirSync(objects).filter(file => file.endsWith('.obj')).map(file => path.join('native', file));
-const common = ['/std:c++20', '/EHsc', ...includes];
 compile(['../native/manifest.cpp', '../native/runtime.cpp', '../native/window.cpp', '../native/input.cpp'], [...common, '/LD', '/Fe../dist/loader/ArkRuntime.dll', ...hookObjects, '/link', '/Brepro']);
 compile(['../native/manifest.cpp', '../native/validation.cpp', '../native/launcher.cpp'], [...common, '/Fe../dist/loader/ArkLoader.exe', '/link', '/Brepro']);
 if (process.argv.includes('--test')) {
@@ -71,13 +77,14 @@ const workerEnv = { ...process.env, PYTHONPATH: [staged, packages].join(path.del
 try { run(python, ['-c', 'import _brotli, lz4.block, PIL.Image, texture2ddecoder'], { env: workerEnv }); }
 catch { throw Error('Python native dependencies do not match the build interpreter. Set QAQR_PYTHON to the interpreter used for QAQR_PY_PACKAGES, or install the pinned requirements for this interpreter.'); }
 const excluded = ['fmod_toolkit', 'pyfmodex', 'UnityPy.export.AudioClipConverter', 'tkinter', 'numpy', 'pandas', 'openpyxl', 'lxml', 'scipy', 'matplotlib'];
-console.log(run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'ArknightsTools', '--distpath', dist, '--workpath', path.join(build, 'python-freeze'), '--specpath', build, '--paths', staged, '--paths', packages, '--collect-all', 'UnityPy', '--collect-all', 'texture2ddecoder', '--collect-data', 'archspec', '--add-data', path.join(root, 'python/android_stock.bin') + path.delimiter + '.', '--add-data', path.join(root, 'python/vorbis_setups.bin') + path.delimiter + '.', ...excluded.flatMap(name => ['--exclude-module', name]), 'python/worker.py'], { env: workerEnv }));
+console.log(run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'ArknightsTools', '--distpath', dist, '--workpath', path.join(build, 'python-freeze'), '--specpath', build, '--paths', staged, '--paths', packages, '--collect-all', 'UnityPy', '--collect-all', 'texture2ddecoder', '--collect-data', 'archspec', '--add-binary', path.join(objects, 'SpineScale.dll') + path.delimiter + '.', '--add-data', path.join(root, 'python/android_stock.bin') + path.delimiter + '.', '--add-data', path.join(root, 'python/vorbis_setups.bin') + path.delimiter + '.', ...excluded.flatMap(name => ['--exclude-module', name]), 'python/worker.py'], { env: workerEnv }));
 const smokeRoot = path.join(build, 'worker-smoke'); fresh(smokeRoot);
 const workerSmoke = spawnSync(path.join(dist, 'ArknightsTools/ArknightsTools.exe'), [], { cwd: root, windowsHide: true, encoding: 'utf8', input: JSON.stringify({ source: smokeRoot }), timeout: 30000 });
 let smokeResponse;
 try { smokeResponse = JSON.parse(workerSmoke.stdout || ''); } catch { throw Error('The frozen offline worker did not start: ' + (workerSmoke.error?.message || workerSmoke.stderr || 'empty output')); }
 if (smokeResponse.success !== false || typeof smokeResponse.error !== 'string') throw Error('Unexpected frozen offline worker response');
 const licenses = path.join(dist, 'licenses'); fs.mkdirSync(licenses, { recursive: true });
+fs.copyFileSync(cnn.source, path.join(licenses, path.basename(cnn.source)));
 require('../cursor/build-qaqr.cjs').build({ output: path.join(dist, 'cursor'), test: process.argv.includes('--test') });
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(licenses, 'Arknights-Mod-Tools-LICENSE.txt'));
 fs.copyFileSync(path.join(root, 'vendor/minhook/LICENSE.txt'), path.join(licenses, 'MinHook-LICENSE.txt'));
@@ -93,5 +100,5 @@ for (const entry of fs.readdirSync(dist, { recursive: true, withFileTypes: true 
   if (/fmod|M4ALauncher|Bootstrapper\.dll/i.test(relative)) throw Error('Opaque or unused audio binary in output: ' + relative);
   inventory[relative] = hash(file);
 }
-fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v5', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'content-preview-v1', 'preview-serve-v1', 'resource-names-v1'], files: inventory }, null, 2));
+fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v6', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'content-preview-v1', 'preview-serve-v1', 'resource-names-v1'], files: inventory }, null, 2));
 console.log('Built source-controlled loader and offline worker; no game executed.');

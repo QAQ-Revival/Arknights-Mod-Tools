@@ -13,6 +13,30 @@ import bundle_builder
 
 
 class TextureQuality(unittest.TestCase):
+    def test_embedded_alpha_is_not_an_independent_sharpening_channel(self):
+        if not quality._spine_kernel():
+            self.skipTest('Run tools/build.cjs --scale-only to build the native upscaler')
+        image = Image.new('RGBA', (128, 128), (255, 255, 255, 0))
+        fill = (112, 70, 54)
+        for x in range(128):
+            for y in range(128):
+                coverage = max(0, min(255, round(255*(y-19-.6*x+.5))))
+                if coverage:
+                    image.putpixel((x, y), (*fill, coverage))
+        result = quality.reconstruct(image, (256, 256), chibi=True)
+        for r, g, b, a in result.get_flattened_data():
+            if a:
+                self.assertEqual((r, g, b), fill)
+        # Location of the half-coverage edge should be stable across columns.
+        def error(im):
+            residuals = []
+            for x in range(16, 240):
+                y = next(i for i in range(256) if im.getpixel((x, i))[3] >= 128)
+                lo, hi = [im.getpixel((x, i))[3] for i in (y-1, y)]
+                residuals.append(y + (127.5-lo)/(hi-lo) - .6*x)
+            return max(residuals)-min(residuals)
+        self.assertLess(error(result), error(quality.reconstruct(image, result.size)) * .65)
+
     def test_rules_distinguish_skin_stage_and_both_facings(self):
         bundle = 'skinpack/char_4163_rosesa.ab'
         other = 'chararts/char_4163_rosesa.ab'

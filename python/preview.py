@@ -493,6 +493,7 @@ class Contents:
         self.enhance = request.get('enhance') is not False
         self.roots = game_roots(request.get('gamePath'))
         self.items = []
+        self.companions = []
         self.makers = {}
         self.warnings = []
         self.views = {}
@@ -630,14 +631,19 @@ class Contents:
             # The special version of an outfit's art (sp_dyn_illust_…, …_sp).
             if re.search(r'^sp_|_spb?(?:\.png)?$', item['name'], re.I):
                 item['special'] = True
-        stems = {key(re.sub(r'\.png$', '', item['name'], flags=re.I)) for item in self.items if item.get('category') == 'illustration'}
-        def copy(item):
+        # Keep the auxiliary sprite available to the comparison window.
+        # It has its own binding even when the normal list shows only the plate.
+        stems = {}
+        for item in self.items:
+            if item.get('category') == 'illustration' and item.get('type') != 'Texture2D':
+                stems[key(re.sub(r'\.png$', '', item['name'], flags=re.I))] = item['id']
+        for item in self.items:
             stem = key(re.sub(r'\.png$', '', item['name'], flags=re.I))
-            return item.get('category') == 'illustration' and item.get('type') != 'Texture2D' and stem.endswith('b') and stem[:-1] in stems
-        dropped = {item['id'] for item in self.items if copy(item)}
+            if (item.get('category') == 'illustration' and item.get('type') != 'Texture2D'
+                    and stem.endswith('b') and stem[:-1] in stems):
+                self.companions.append({**item, 'companionOf': stems[stem[:-1]]})
+        dropped = {item['id'] for item in self.companions}
         self.items = [item for item in self.items if item['id'] not in dropped]
-        for value in dropped:
-            del self.makers[value]
 
     def voice_title(self, bundle, clip):
         if self.titles is None:
@@ -1092,7 +1098,8 @@ class Contents:
                 rendered = picture
                 if self.enhance:
                     rendered = self.reference_page(bundle, textures[index], parts, picture) or reconstruct(
-                        picture, spine_size(picture.size), premultiplied=not straight, split=split)
+                        picture, spine_size(picture.size), premultiplied=not straight, split=split,
+                        chibi=model_role in ('front', 'back', 'battle', 'build'))
                 save_png(rendered, out / name)
                 pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
             for region in description['regions']:
@@ -1199,6 +1206,8 @@ def preview_is_atlas(root, atlas_files):
 def index(request, contents=None):
     contents = contents or Contents(request)
     result = {'success': True, 'items': contents.items, 'cardItems': card_items(contents.items), 'bundles': [relative for relative, _ in contents.bundles], 'atlasFiles': sorted(contents.atlas_files), 'warnings': contents.warnings}
+    if contents.companions:
+        result['companions'] = contents.companions
     if request.get('checkPreview') and contents.root is not None and contents.root.is_dir() and contents.atlas_files:
         result['previewIsAtlas'] = preview_is_atlas(contents.root, sorted(contents.atlas_files))
     return result
