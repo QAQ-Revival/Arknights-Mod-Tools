@@ -85,19 +85,28 @@ def difference(a, b, plate=False):
 def compare(a, b):
     names = sorted(set(a) | set(b))
     changed = [k for k in names if k not in a or k not in b or a[k][0] != b[k][0]]
-    details = {'files': len(names), 'different': len(changed)}
-    main = sorted((k for k in names if k.endswith('.png')), key=lambda k: k.endswith('[alpha].png'))
+    details = {'files': len(names), 'different': len(changed), 'changes': []}
+    if not changed:
+        return details
     plate = all(k.startswith('char_') and '__texture_' not in k and not k.endswith('[alpha].png') for k in names)
     # Report the principal painting separately from its cropped "b" image.
-    for key in main:
+    if any(k not in changed and k.startswith('char_') and '__texture_' not in k
+           and k.endswith('.png') and not k.endswith(('b.png', '[alpha].png')) for k in names):
+        details['samePlate'] = True
+    # Return all changed filenames. Bound full image comparisons on large
+    # effect packs, but include both facings and both coverage maps for chibis.
+    measured = 0
+    for key in sorted(changed, key=lambda k: (not k.endswith('.png'), not k.startswith('front_'), k)):
+        row = {'name': key}
         if key not in a or key not in b:
-            continue
-        if key not in changed:
-            if key.startswith('char_') and '__texture_' not in key and not key.endswith('b.png'):
-                details['samePlate'] = True
-            continue
-        if 'texture' not in details:
-            details.update(texture=key, **difference(a[key][1], b[key][1], plate))
+            row['only'] = 'base' if key in a else 'other'
+        elif key.endswith('.png') and (not measured or (measured < 8 and key.startswith(('front_', 'back_', 'build_')))):
+            metrics = difference(a[key][1], b[key][1], plate)
+            if not measured:
+                details.update(texture=key, **metrics)
+            row.update(metrics)
+            measured += 1
+        details['changes'].append(row)
     return details
 
 

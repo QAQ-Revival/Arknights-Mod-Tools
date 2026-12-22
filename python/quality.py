@@ -26,9 +26,48 @@ def art_size(size, original=None):
     return size
 
 
-def reconstruct(image, size, *, premultiplied=False):
+def repair_split_edges(rgba):
+    """Limit bright fringes in a premultiplied atlas with a separate mask.
+
+    Independently block-compressed colour and coverage can disagree at a
+    contour. Even RGB <= alpha can be much brighter than the adjacent fill.
+    Bound only suspect transition texels with an opaque neighbour. Leave
+    interior highlights and translucent regions without a reference alone.
+    """
+    alpha = rgba.getchannel('A')
+    histogram = alpha.histogram()
+    if histogram[255] == rgba.width * rgba.height or not sum(histogram[248:]):
+        return rgba
+    channels = rgba.split()[:3]
+    # RGBa is Pillow's premultiplied mode. Decode the reference colour
+    # using its own coverage, including almost-opaque compressed texels.
+    reference = Image.frombytes('RGBa', rgba.size, rgba.tobytes()).convert('RGBA')
+    opaque = alpha.point(lambda a: 255 if a >= 248 else 0)
+    expand = ImageFilter.MaxFilter(3)
+    edge = ImageChops.subtract(opaque.filter(expand), opaque)
+    limits, excess = [], []
+    for i, channel in enumerate(channels):
+        neighbour = ImageChops.darker(reference.getchannel(i), opaque).filter(expand)
+        limit = ImageChops.multiply(neighbour, alpha)
+        limits.append(limit)
+        excess.append(ImageChops.subtract(channel, limit))
+    # A single brighter channel can be an intentional coloured line.
+    lo, hi = ImageChops.darker, ImageChops.lighter
+    r, g, b = excess
+    majority = hi(lo(r, g), lo(hi(r, g), b))
+    over = ImageChops.subtract(hi(hi(channels[0], channels[1]), channels[2]), alpha)
+    suspect = lo(edge, hi(majority, over).point(lambda x: 255 if x > 5 else 0))
+    fixed = [Image.composite(lo(channel, limit), channel, suspect)
+             for channel, limit in zip(channels, limits)]
+    return Image.merge('RGBA', (*fixed, alpha))
+
+
+def reconstruct(image, size, *, premultiplied=False, split=False):
     """Interpolate on coverage-weighted channels. Cap overshoot against a
     bilinear reference so fine dark strokes do not acquire bright fringes."""
+    split = split and max(image.size) <= 2048
+    if split and premultiplied:
+        image = repair_split_edges(image)
     if image.size == size:
         return image
     rgba = image.convert('RGBA')
@@ -43,6 +82,14 @@ def reconstruct(image, size, *, premultiplied=False):
         upper = ImageChops.add(smooth, smooth, scale=2, offset=22)
         lower = ImageChops.add(smooth, smooth, scale=2, offset=-22)
         return ImageChops.lighter(lower, ImageChops.darker(upper, sharp))
+    if split and premultiplied:
+        # Sharpen only solid interiors. Applying two independent nonlinear
+        # filters across an edge would undo the coverage correction above.
+        solid = alpha.point(lambda v: 255 if v == 255 else 0).filter(ImageFilter.MinFilter(3))
+        weight = solid.resize(size, Image.Resampling.BILINEAR).point(lambda v: 255 if v == 255 else 0)
+        colour = Image.composite(detail(rgb), rgb.resize(size, Image.Resampling.BILINEAR), weight)
+        coverage = alpha.resize(size, Image.Resampling.BILINEAR)
+        return Image.merge('RGBA', (*[ImageChops.darker(c, coverage) for c in colour.split()], coverage))
     colour = detail(rgb)
     if alpha.getextrema() == (255, 255):
         return colour.convert('RGBA')

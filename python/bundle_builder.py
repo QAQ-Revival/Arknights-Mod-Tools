@@ -206,6 +206,18 @@ def enhanced_texture(image, original, target, pages, relative):
     return image
 
 
+def split_page(colour, mask):
+    """Reconstruct one colour/coverage pair in a common texel space."""
+    if colour.size != mask.size or max(colour.size) > 2048:
+        return None
+    combined = colour.convert('RGBA')
+    combined.putalpha(mask.getchannel('R'))
+    if has_straight_alpha(combined):
+        return None
+    result = reconstruct(combined, spine_size(combined.size), premultiplied=True, split=True)
+    return result.convert('RGB').convert('RGBA'), result.getchannel('A').convert('RGBA')
+
+
 def build_one(task):
     """Make one bundle from its original and the files that replace objects in it, write it into
     the build, and return its index entry. Runs in a process of its own in a large build."""
@@ -247,25 +259,41 @@ def build_one(task):
     expected = {}
     labels = {identity(r['object']): r['target'] for r in records}
     pages = model_pages(records, winners, identity)
-    def write_texture(obj, image, target):
+    def write_texture(obj, image, target, *, ready=False):
         oid = identity(obj)
         data = obj.read()
-        enhanced = enhanced_texture(image, data, target, pages, relative)
+        enhanced = image if ready else enhanced_texture(image, data, target, pages, relative)
         signature = pixels(enhanced)
         if oid in expected and expected[oid] != signature:
             raise ValueError('Conflicting separate alpha for ' + target)
         data.set_image(enhanced, target_format=TextureFormat.RGBA32)
-        if enhanced is not image and data.m_TextureSettings.m_FilterMode == 0:
+        if (ready or enhanced is not image) and data.m_TextureSettings.m_FilterMode == 0:
             data.m_TextureSettings.m_FilterMode = 1
         data.save()
         expected[oid] = signature
         changed.append(target)
+    def write_pair(rec, image, mask):
+        target = rec['target']
+        alpha = rec.get('alphaObject')
+        if (not alpha or not rec.get('alphaTransformCompatible', True) or rec.get('alphaAmbiguous')
+                or not target.lower().startswith(('front_', 'back_', 'build_'))
+                or target.lower().removesuffix('.png') not in pages):
+            return False
+        fixed = split_page(image, mask)
+        if fixed is None:
+            return False
+        write_texture(rec['object'], fixed[0], target, ready=True)
+        write_texture(alpha, fixed[1], labels.get(identity(alpha), alpha.read().m_Name), ready=True)
+        return True
     for record, file in winners.values():
         if record["kind"] == "texture":
             alpha = record.get('alphaObject')
             companion = pairs.get(str(file))
             explicit = identity(alpha) in winners if alpha else companion and companion[0] in direct_files
-            for obj, image in texture_replacements(record, file, companion, explicit):
+            replacements = list(texture_replacements(record, file, companion, explicit))
+            if len(replacements) == 2 and write_pair(record, replacements[1][1], replacements[0][1]):
+                continue
+            for obj, image in replacements:
                 write_texture(obj, image, labels.get(identity(obj), record['target']))
         elif record["kind"] == "spine":
             data = record['object'].read()
@@ -287,7 +315,12 @@ def build_one(task):
             data = obj.read()
             size = data.m_Width, data.m_Height
             if spine_size(size) != size:
-                write_texture(obj, texture_picture(data).convert('RGBA'), target)
+                image = texture_picture(data).convert('RGBA')
+                alpha = rec.get('alphaObject')
+                if (alpha and identity(alpha) not in expected and identity(alpha) not in winners and
+                        write_pair(rec, image, texture_picture(alpha.read()).convert('RGBA'))):
+                    continue
+                write_texture(obj, image, target)
     if not changed and not targets:
         return None
     preserved = {identity(obj): hashlib.sha256(obj.get_raw_data()).digest() for obj in env.objects if identity(obj) not in expected}
@@ -314,7 +347,7 @@ def build_one(task):
     replacement = 'bundles/' + relative
     place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
-            "textureLayout": 3, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
+            "textureLayout": 4, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
 
@@ -666,9 +699,13 @@ def _build(request, hashes, pool):
                 affected_pages = any(name.lower().endswith('.png') and (artwork or name.lower().startswith(
                     ('illust_', 'build_', 'front_', 'back_', 'dyn_', 'sp_dyn_', 'entry_dyn_')))
                     for name in entry.get('resources', []))
-                if bool(entry.get('originalHD')) != original_hd(relative) or (entry.get('textureLayout') != 3 and affected_pages):
+                split_chibi = any(name.lower().startswith(('front_', 'back_', 'build_')) and name.lower().endswith('[alpha].png')
+                                  for name in entry.get('resources', []))
+                layout = entry.get('textureLayout')
+                if (bool(entry.get('originalHD')) != original_hd(relative) or
+                        (layout not in (3, 4) and affected_pages) or (layout == 3 and split_chibi)):
                     cached = None
-            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3)
+            if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4)
                     and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
                 # A v1 build did not extract embedded alpha for split game
                 # materials. Inspect the original once, keep unaffected outputs.

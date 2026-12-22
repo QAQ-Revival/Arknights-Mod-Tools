@@ -1066,7 +1066,8 @@ class Contents:
                 straight = has_straight_alpha(picture)
                 name = f'page{base + index + 1}.png'
                 # Keep the atlas dimensions below in the source coordinate space.
-                save_png(reconstruct(picture, spine_size(picture.size), premultiplied=not straight), out / name)
+                split = textures[index].alpha is not None and model_role in ('front', 'back', 'battle', 'build')
+                save_png(reconstruct(picture, spine_size(picture.size), premultiplied=not straight, split=split), out / name)
                 pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
             for region in description['regions']:
                 regions.append({**region, 'page': region['page'] + base})

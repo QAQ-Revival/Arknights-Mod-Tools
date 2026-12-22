@@ -9,9 +9,48 @@ from PIL import Image
 import quality
 import stock
 import compare_parts
+import bundle_builder
 
 
 class TextureQuality(unittest.TestCase):
+    def test_split_pma_stays_neutral_when_two_same_coloured_parts_overlap(self):
+        fill = (194, 160, 110)
+        image = Image.new('RGBA', (96, 96))
+        image.paste((*fill, 255), (0, 0, 48, 96))
+        # All three channels remain <= coverage, yet the overlapping edge
+        # is visibly brighter than the identical fill below it.
+        image.paste((128, 118, 83, 128), (48, 0, 49, 96))
+        self.assertFalse(quality.has_straight_alpha(image))
+        fixed = quality.repair_split_edges(image)
+        self.assertEqual(fixed.getchannel('A').tobytes(), image.getchannel('A').tobytes())
+        self.assertEqual(fixed.getpixel((47, 16)), (*fill, 255))
+        for size in (image.size, (192, 192)):
+            result = quality.reconstruct(image, size, premultiplied=True, split=True)
+            for r, g, b, a in result.get_flattened_data():
+                for c, bg in zip((r, g, b), fill):
+                    self.assertLessEqual(c, a)
+                    self.assertLessEqual(c + round(bg * (255 - a) / 255), bg + 1)
+        colour, mask = bundle_builder.split_page(image.convert('RGB'), image.getchannel('A').convert('RGB'))
+        colour.putalpha(mask.getchannel('R'))
+        self.assertEqual(colour.tobytes(), result.tobytes())
+
+    def test_unrelated_translucent_regions_and_straight_pages_are_not_repaired(self):
+        fog = Image.new('RGBA', (96, 96), (32, 29, 30, 64))
+        self.assertEqual(quality.repair_split_edges(fog).tobytes(), fog.tobytes())
+        self.assertIsNone(bundle_builder.split_page(Image.new('RGB', fog.size, 'white'), fog.convert('RGB')))
+
+    def test_report_both_facing_pages_and_masks_as_separate_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def version(name, colour):
+                Image.new('RGBA', (3, 3), colour).save(Path(folder) / name)
+                return dict(source=folder, bindings=[dict(file=name, target=side + '_char_001_demo' + suffix)
+                            for side in ('front', 'back') for suffix in ('.png', '[alpha].png')])
+            diff, = compare_parts.run({'versions': [version('red.png', 'red'), version('blue.png', 'blue')]})['results']
+            self.assertEqual(diff['different'], 4)
+            self.assertEqual(len(diff['changes']), 4)
+            self.assertTrue(diff['changes'][0]['name'].startswith('front_'))
+            self.assertEqual([item['changed'] for item in diff['changes']], [9] * 4)
+
     def test_opaque_padding_never_bleeds_and_premultiplied_channels_stay_bounded(self):
         image = Image.new('RGBA', (128, 128), (255, 255, 255, 0))
         image.paste((0, 0, 180, 180), (13, 12, 87, 95))
