@@ -460,6 +460,9 @@ def export_selected(request, plans, payloads, requires_selection=False, *, sourc
 
 
 def run(request, *, payload_sink=None):
+    if request.get("action") == "review-import":
+        import import_review
+        return import_review.run(request)
     if request.get("action") == "group-previews":
         import preview_groups
         return preview_groups.group(request)
@@ -680,10 +683,13 @@ def serve():
         try:
             message = json.loads(line.decode("utf-8"))
             request = message["request"]
-            if request.get("action") not in ("preview-index", "preview-extract", "preview-warm"):
+            if request.get("action") not in ("preview-index", "preview-extract", "preview-warm", "review-import"):
                 raise ValueError("Only previews are served")
             with contextlib.redirect_stdout(sys.stderr):
-                if request["action"] == "preview-warm":
+                if request["action"] == "review-import":
+                    import import_review
+                    result = import_review.run(request)
+                elif request["action"] == "preview-warm":
                     # Requests share one worker. Only warm the file listings here:
                     # unpacking the game's full asset index and profession table
                     # blocks the first click even for Mods that never need them.
