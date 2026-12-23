@@ -507,6 +507,46 @@ class ScopedReload(unittest.TestCase):
             finally:
                 _bundle_index.cache_clear()
 
+    def test_a_part_fits_the_updated_game_without_the_effects_it_dropped(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game, source, records, broken, rebuilt = spine_library(root, ['a', 'b'])
+            # One Mod per skeleton: both have an effect texture the game no longer keeps in the
+            # bundle; the skeleton of the second is gone from it as well.
+            (source / '.qaqr-resources.json').unlink()
+            for name in ('a', 'b'):
+                (source / name).mkdir()
+                (source / (name + '.skel')).rename(source / name / (name + '.skel'))
+                effect = name + '__texture_star_179.png'
+                (source / name / effect).write_bytes(b'effect')
+                (source / name / '.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [
+                    {'file': file, 'target': file, 'bundle': f'skinpack/{name}.ab'} for file in (name + '.skel', effect)]}))
+            seen = []
+            def updated(file, return_env=False):
+                seen.append(file.name)
+                result = records(file, return_env)
+                return ([{'target': 'other.skel', **{k: v for k, v in result[0][0].items() if k != 'target'}}], *result[1:]) if file.name == 'b.ab' else result
+            request = {'source': str(source), 'gamePath': str(game), 'output': str(root / 'work/PC-Bundles'), 'skipUnboundMods': True}
+            def reparse(encoded):
+                return FakeEnv(json.loads(encoded))
+            try:
+                with patch('bundle_builder.bundle_records', updated), patch('bundle_builder.UnityPy.load', reparse):
+                    result = build_bundles(request)
+                    self.assertEqual(result['adaptedMods'], [{'mod': 'a', 'left': ['a__texture_star_179.png']}])
+                    self.assertEqual([item['mod'] for item in result['skippedMods']], ['b'])
+                    (entry,) = result['bundles']
+                    self.assertEqual((entry['logical'], entry['inputs'], entry['absent']), ('skinpack/a.ab', ['a/a.skel'], ['a__texture_star_179.png']))
+                    # What the game does not have is remembered with the bundle: nothing is read again for it.
+                    (root / 'work/PC-Bundles/bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': result['bundles']}))
+                    seen.clear()
+                    again = build_bundles({**request, 'excludeMods': ['b']})
+                    self.assertEqual((again['reusedBundleCount'], again['adaptedMods'], seen), (1, result['adaptedMods'], []))
+                    # The running game takes the part the same way.
+                    patched = build_bundles({'source': str(source), 'scopeSources': [str(source / 'a')], 'gamePath': str(game), 'output': str(root / 'patch')})
+                    self.assertEqual([bundle['inputs'] for bundle in patched['bundles']], [['a/a.skel']])
+            finally:
+                _bundle_index.cache_clear()
+
     def test_a_bundle_the_game_moved_is_read_under_its_former_name(self):
         from manifest_fixture import write_root
         from pc_layout import _listing, _manifest

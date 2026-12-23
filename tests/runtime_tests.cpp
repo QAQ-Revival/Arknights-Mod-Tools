@@ -156,6 +156,11 @@ int wmain(int argc, wchar_t** argv) {
         check(ark::normalized(static_cast<fixture::Bundle*>(::loadAsset(oldA, nullptr, nullptr))->file) == ark::normalized(a), "Disabling did not restore the original bundle");
         check(ark::sha256(a) == baselineHash && fixture::reads[ark::normalized(b)] == 1, "Original or unrelated resources changed");
         check(send(statusDirectory / L"outside.tsv").find("\"success\":false") != std::string::npos, "Out-of-scope patch accepted");
+        auto fourth = patch(L"fourth", b); send(fourth);
+        check(static_cast<fixture::Bundle*>(::loadSync(name(b), 0, 0))->file == fourth.parent_path() / L"changed.ab", "Replacement was not used before the update");
+        std::ofstream(b) << "updated original";
+        check(ark::normalized(static_cast<fixture::Bundle*>(::loadSync(name(b), 0, 0))->file) == ark::normalized(b) && updatedOriginals.load() == 1,
+            "A bundle made for the earlier original was given to the updated game");
         originalShutdown = [] { fixture::registered = false; };
         shutdownRuntime();
         check(detaching.load() && !fixture::registered, "Runtime shutdown did not precede domain teardown");

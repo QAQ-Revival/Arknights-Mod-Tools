@@ -419,6 +419,41 @@ def read_targets(directory):
     return {}
 
 
+def picture_area(file):
+    try:
+        with file.open('rb') as stream:
+            head = stream.read(24)
+        return int.from_bytes(head[16:20], 'big') * int.from_bytes(head[20:24], 'big') if head[12:16] == b'IHDR' else 0
+    except OSError:
+        return 0
+
+
+def left_behind(unbound, items, found):
+    """The files a Mod does without on the current game, of those that match nothing in it.
+    An update moves effect textures into bundles that operators share, or drops them, while the
+    part itself stays as it was; the game's own are used for those. What makes the part has to be
+    there in full: models with their atlases and pages, and of loose pictures the large ones.
+    A Mod that lost any of that is not in the result, so that it is never half applied."""
+    groups = {}
+    for item in items:
+        groups.setdefault(item['mod'], []).append(item)
+    result = {}
+    for mod in {item['mod'] for item in unbound}:
+        gone = [item for item in unbound if item['mod'] == mod]
+        if any(not item['bundle'] or found.get(item['file']) for item in gone):
+            continue  # Unbound for another reason: it has no bundle, or fits more than once.
+        def spare(item):
+            peers = [peer for peer in groups[mod] if peer['bundle'].casefold() == item['bundle'].casefold()]
+            if '__texture_' not in item['key'] or not any(found.get(peer['file']) for peer in peers):
+                return False
+            if any('__texture_' not in peer['key'] for peer in peers):
+                return True
+            return picture_area(item['file']) * 2 < max(picture_area(peer['file']) for peer in peers)
+        if all(item['bundle'] for item in groups[mod]) and all(map(spare, gone)):
+            result[mod] = gone
+    return result
+
+
 def input_fingerprints(items, source, hash_file, approved_pairs, previous=()):
     """The fingerprint of one bundle's inputs, then the one older builds stored.
     A conflict approval concerns the bundle both of its files go into; older
@@ -656,6 +691,9 @@ def _build(request, hashes, pool):
             raise ValueError('Too many bundles in a single patch')
 
     names_read = {}
+    # Names Mods have files for that an original has no object of. An index entry keeps them, so that
+    # the next build knows without reading the original again.
+    absent = {}
     settings = request.get('quality') or {}
     @lru_cache(maxsize=None)
     def quality(relative):
@@ -727,6 +765,11 @@ def _build(request, hashes, pool):
                 report('scan', index, len(selected_originals))
             before_hash = hash_file(original)
             items = by_bundle.get(relative.casefold(), [])
+            if fully_bound and items:
+                lacking = absent.setdefault(relative, set())
+                lacking.update(key for entry, _ in cache.get(relative.casefold(), ()) if isinstance(entry.get('absent'), list)
+                               and entry.get('sourceSha256') == before_hash for key in entry['absent'])
+                items = [item for item in items if item['key'] not in lacking]
             selected = None
             if not fully_bound:
                 selected, items = select_inputs(relative, targets_of(relative, original, before_hash))
@@ -801,6 +844,7 @@ def _build(request, hashes, pool):
             names, split = names_read[relative, before_hash]
             if fully_bound:
                 selected, _ = select_inputs(relative, names)
+                absent.setdefault(relative, set()).update(item['key'] for item in by_bundle.get(relative.casefold(), ()) if not matches.get(item['file']))
             else:
                 selected = legacy_inputs[relative]
             if relative in legacy and not any(target and normalized(target) in split and
@@ -815,16 +859,23 @@ def _build(request, hashes, pool):
                 removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
         return loaded, reused, removed, fingerprints, matches
 
-    # A full build can leave out a Mod the current game cannot take as a whole,
-    # with the reason, so a game update never stops every other Mod. Leaving it
-    # out entirely, rather than its unmatched files, never applies half of it.
+    # A full build can leave out a Mod the current game cannot take, with the
+    # reason, so a game update never stops every other Mod.
     skip_unbound = (dry_run or request.get('skipUnboundMods') is True) and not scoped
     mod_of = {item['file']: item['mod'] for item in resources}
-    skipped = {}
+    by_file = {item['file']: item for item in resources}
+    skipped, adapted, spared = {}, {}, set()
     while True:
-        loaded, reused, removed, fingerprints, matches = plan([item for item in resources if item['mod'] not in skipped])
+        taken = [item for item in resources if item['mod'] not in skipped and item['file'] not in spared]
+        loaded, reused, removed, fingerprints, matches = plan(taken)
         unbound = [(file, records) for file, records in matches.items() if len(records) != 1]
-        if not unbound or not skip_unbound:
+        if not unbound:
+            break
+        for mod, items in left_behind([by_file[file] for file, _ in unbound], taken, matches).items():
+            adapted.setdefault(mod, []).extend(item['file'].name for item in items)
+            spared.update(item['file'] for item in items)
+        unbound = [(file, records) for file, records in unbound if file not in spared]
+        if unbound and not skip_unbound:
             break
         for file, records in unbound:
             entry = skipped.setdefault(mod_of[file], {'mod': mod_of[file], 'missing': [], 'ambiguous': []})
@@ -836,8 +887,9 @@ def _build(request, hashes, pool):
     if ambiguous:
         raise ValueError('Specify a bundle in the resource manifest for: ' + ', '.join(ambiguous[:8]))
     skipped_mods = [{**entry, 'missing': entry['missing'][:8], 'ambiguous': entry['ambiguous'][:8]} for entry in skipped.values()]
+    adapted_mods = [{'mod': mod, 'left': names} for mod, names in adapted.items() if mod not in skipped]
     if dry_run:
-        return {'success': True, 'dryRun': True, 'gameVersion': game_version(roots), 'skippedMods': skipped_mods, 'resourceCount': len(matches), 'bundleCount': len(loaded) + len(reused)}
+        return {'success': True, 'dryRun': True, 'gameVersion': game_version(roots), 'skippedMods': skipped_mods, 'adaptedMods': adapted_mods, 'resourceCount': len(matches), 'bundleCount': len(loaded) + len(reused)}
     in_place = not scoped
     if in_place:
         output.mkdir(parents=True, exist_ok=True)
@@ -854,6 +906,8 @@ def _build(request, hashes, pool):
             partial.write('\n')  # A build that was killed may have stopped in the middle of a line.
         bundles = []
         def finished(entry, listed=False):
+            if absent.get(entry['logical']):
+                entry['absent'] = sorted(absent[entry['logical']])
             bundles.append(entry)
             if partial and not listed:
                 partial.write(json.dumps(entry, ensure_ascii=False) + '\n')
@@ -926,7 +980,7 @@ def _build(request, hashes, pool):
             partial.close()
         if not in_place:
             stage.rename(output)
-        return {"success": True, **({"managedBindingsVersion": 1} if supplied is not None else {}), "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
+        return {"success": True, **({"managedBindingsVersion": 1} if supplied is not None else {}), "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "adaptedMods": adapted_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
         if partial:
             partial.close()

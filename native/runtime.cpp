@@ -123,7 +123,14 @@ struct Managed {
     ~Managed() { if (!detaching.load()) { RuntimeThread thread; if (thread) handleFree(handle); } }
     void* get() const { RuntimeThread thread; return thread ? handleTarget(handle) : nullptr; }
 };
-struct Target { ark::fs::path file; std::string version; std::shared_ptr<Managed> name; };
+// What tells an original from the one an update puts in its place while the game runs.
+struct Stamp { uint64_t size = 0, written = 0; bool operator==(const Stamp&) const = default; };
+Stamp stampOf(const std::wstring& file) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (file.empty() || !GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info)) return {};
+    return {(uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime};
+}
+struct Target { ark::fs::path file; std::string version; std::shared_ptr<Managed> name; Stamp original; };
 struct Loaded {
     void* identity = nullptr;
     std::wstring source;
@@ -139,22 +146,32 @@ std::map<std::wstring, std::shared_ptr<Target>> targets;
 std::map<void*, std::shared_ptr<Loaded>> loaded;
 std::map<std::wstring, std::vector<std::weak_ptr<Loaded>>> sourceBundles;
 size_t remembered = 0, pendingLoads = 0;
-std::atomic_size_t restoredBundles = 0, ignoredStaleUnloads = 0;
+std::atomic_size_t restoredBundles = 0, ignoredStaleUnloads = 0, updatedOriginals = 0;
 std::map<void*, Pending> creating;
 std::map<std::wstring, std::vector<Pending>> assetRequests;
 
-std::shared_ptr<Target> makeTarget(const ark::fs::path& file, const std::string& version) {
+std::shared_ptr<Target> makeTarget(const ark::fs::path& file, const std::string& version, const std::wstring& source = {}) {
     RuntimeThread thread;
     if (!thread) throw std::runtime_error("Could not register an IL2CPP resource thread");
     auto name = file.wstring();
     auto object = stringNew(name.data(), static_cast<int32_t>(name.size()));
     if (!object) throw std::runtime_error("Could not create a resource path");
-    return std::make_shared<Target>(Target{file, version, std::make_shared<Managed>(object)});
+    return std::make_shared<Target>(Target{file, version, std::make_shared<Managed>(object), stampOf(source)});
 }
 std::shared_ptr<Target> targetFor(const std::wstring& source) {
     std::lock_guard lock(stateMutex);
     auto found = targets.find(source);
     return found == targets.end() ? nullptr : found->second;
+}
+// The game can update itself after the manifest was accepted. A bundle made from the earlier original
+// does not belong to the new one, whose own is used until Mods are prepared for it.
+std::shared_ptr<Target> currentTarget(const std::wstring& source) {
+    auto target = targetFor(source);
+    if (!target || stampOf(source) == target->original) return target;
+    std::lock_guard lock(stateMutex);
+    auto found = targets.find(source);
+    if (found != targets.end() && found->second == target) { targets.erase(found); ++updatedOriginals; }
+    return nullptr;
 }
 bool same(const std::shared_ptr<Target>& a, const std::shared_ptr<Target>& b) {
     return (!a && !b) || (a && b && a->version == b->version);
@@ -252,7 +269,7 @@ void* loadFile(LoadBundle original, void* input, uint32_t crc, uint64_t offset, 
     if (internalLoad) return original(input, crc, offset);
     auto source = sourceFor(input, offset);
     if (source.empty()) return original(input, crc, offset);
-    auto target = targetFor(source);
+    auto target = currentTarget(source);
     if (!reloadAvailable) return original(target ? target->name->get() : input, target ? 0 : crc, offset);
     std::shared_ptr<Loaded> previous;
     { std::lock_guard lock(stateMutex); auto found = sourceBundles.find(source); if (found != sourceBundles.end()) for (auto it = found->second.rbegin(); it != found->second.rend(); ++it) if (auto entry = it->lock(); entry && !entry->successor && entry->object->get()) { previous = entry; break; } }
@@ -339,6 +356,7 @@ std::string response(size_t changed = 0) {
         ",\"manifest\":" + ark::jsonString(ark::utf8((statusDirectory / L"manifest.tsv").wstring())) +
         ",\"lastPatch\":" + ark::jsonString(ark::utf8(lastPatch)) + ",\"changedBundles\":" + std::to_string(changed) + ",\"mappedBundles\":" + std::to_string(targets.size()) + ",\"refreshRequired\":true" +
         ",\"restoredBundles\":" + std::to_string(restoredBundles.load()) + ",\"ignoredStaleUnloads\":" + std::to_string(ignoredStaleUnloads.load()) +
+        ",\"updatedOriginals\":" + std::to_string(updatedOriginals.load()) +
         ",\"mouseCoalescing\":" + mouse() + "}";
 }
 void serve() {
@@ -372,7 +390,7 @@ void serve() {
                 auto patch = ark::readManifest(request, true);
                 if (!patch.partial || ark::normalized(patch.game) != ark::normalized(executable)) throw std::runtime_error("Reload patch does not belong to this game");
                 std::map<std::wstring, std::shared_ptr<Target>> changes;
-                for (const auto& entry : patch.entries) changes.emplace(ark::normalized(entry.source), entry.replacement.empty() ? nullptr : makeTarget(entry.replacement, entry.replacementHash));
+                for (const auto& entry : patch.entries) changes.emplace(ark::normalized(entry.source), entry.replacement.empty() ? nullptr : makeTarget(entry.replacement, entry.replacementHash, ark::normalized(entry.source)));
                 {
                     std::lock_guard lock(stateMutex);
                     auto next = targets;
@@ -433,7 +451,7 @@ void initializeManagedRuntime() {
     std::vector<void*> addresses;
     for (const auto& hook : hooks) addresses.push_back(resolve(hook.name));
     if (!addresses[0] || !addresses[1]) throw BindingsNotReady("Waiting for Unity AssetBundle internal-call registration");
-    for (const auto& entry : startupManifest.entries) targets.emplace(ark::normalized(entry.source), makeTarget(entry.replacement, entry.replacementHash));
+    for (const auto& entry : startupManifest.entries) targets.emplace(ark::normalized(entry.source), makeTarget(entry.replacement, entry.replacementHash, ark::normalized(entry.source)));
     for (size_t i = 2; i < addresses.size(); ++i) {
         if (!addresses[i] || std::find(addresses.begin(), addresses.begin() + i, addresses[i]) != addresses.begin() + i) reloadAvailable = false;
     }
