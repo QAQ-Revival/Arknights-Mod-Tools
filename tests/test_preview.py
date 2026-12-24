@@ -307,6 +307,11 @@ class LooseMod(unittest.TestCase):
         variant, = result['variants']
         self.assertEqual(variant['face'], {'x': 15, 'y': 16, 'width': 8, 'height': 9})
         self.assertEqual([(face['number'], face['whole']) for face in variant['expressions']], [(1, False), (2, True)])
+        # The figure of the Mod is 4 pixels wide. In a game figure of 40 its face lies ten times further.
+        objects[21-1].tree['m_Rect'] = {'width': 40, 'height': 80}
+        groups = preview.portrait_groups({'spriteGroups': [group]}, preview.resolver(objects))
+        scaled, = contents.write_portrait(self.output, groups, lambda sprite, alpha, output: (4, 4))['variants']
+        self.assertEqual(scaled['face'], {'x': 1.5, 'y': 0.8, 'width': 0.8, 'height': 0.45})
         self.assertEqual((self.output / item / variant['image']).read_bytes(), (inputs / 'avg_npc_002-0.png').read_bytes())
         # Legacy single groups use plain numbers, capitalised placement fields and detached masks.
         objects[21].name = '1'

@@ -1047,9 +1047,9 @@ class Contents:
         isWholeBody replaces the whole figure, the others go where the figure shows its face."""
         variants = []
         draw = draw or write_sprite
-        for variant, (group, sprite, alpha, numbered) in enumerate(groups, 1):
+        for variant, (group, body, alpha, numbered) in enumerate(groups, 1):
             name = f'v{variant}-body.png'
-            width, height = draw(sprite, alpha, out / name)
+            width, height = draw(body, alpha, out / name)
             expressions = []
             for number, sprite, alpha, whole in numbered:
                 image = f'v{variant}-{number}.png'
@@ -1057,9 +1057,13 @@ class Contents:
                 expressions.append({'number': number, 'image': image, 'whole': whole})
             position = group.get('facePos') or group.get('FacePos') or {}
             size = group.get('faceSize') or group.get('FaceSize') or {}
+            # The game measures the place in its own figure. A Mod's may have another resolution.
+            rect = body.read_typetree().get('m_Rect') or {} if group else {}
+            across, down = width / (rect.get('width') or width), height / (rect.get('height') or height)
             variants.append({'image': name, 'width': width, 'height': height, 'expressions': expressions,
-                             'face': {'x': float(position.get('x', 0)), 'y': float(position.get('y', 0)), 'width': float(size.get('x', 0)), 'height': float(size.get('y', 0))}})
-        return {'variants': variants}
+                             'face': {'x': position.get('x', 0) * across, 'y': position.get('y', 0) * down,
+                                      'width': size.get('x', 0) * across, 'height': size.get('y', 0) * down}})
+        return {'variants': variants, 'faceVersion': 1}
 
     def reference_page(self, bundle, texture, parts, picture):
         if (not self.roots or not bundle or not texture.file or texture.alpha or max(picture.size) > 1024
