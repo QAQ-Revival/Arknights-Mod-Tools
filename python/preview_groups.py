@@ -1,5 +1,6 @@
 """Reversible grouping for one visible part. Never a file removal proof."""
 import hashlib
+from functools import cache
 from pathlib import Path
 from PIL import Image, ImageChops as C
 from pc_layout import checked_file
@@ -168,6 +169,9 @@ def _match(x, y, same_mask, model):
 def group(request):
     kind = request['kind']
     versions = request['versions']
+    # A page may be compared to every other version. Keep only digests,
+    # scoped to this request so a later edit to the same path is visible.
+    signature = cache(_signature)
     rows = []
     for version in versions:
         try:
@@ -199,8 +203,8 @@ def group(request):
                 for n, (page, candidate) in enumerate(zip(left[1],right[1])):
                     mask = page[1]
                     other = candidate[1]
-                    same = bool(mask and other and _signature(mask[0])==_signature(other[0]))
-                    if (same or not (mask or other)) and _signature(page[0]) == _signature(candidate[0]):
+                    same = bool(mask and other and signature(mask[0])==signature(other[0]))
+                    if (same or not (mask or other)) and signature(page[0]) == signature(candidate[0]):
                         results.append('same')
                         continue
                     image = base[n] or _page(page)

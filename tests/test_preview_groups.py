@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from PIL import Image, ImageDraw
 
@@ -10,6 +11,21 @@ import atlas_reference
 
 
 class PreviewGroups(unittest.TestCase):
+    def test_each_page_is_hashed_once_per_group_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            entries = []
+            for i in range(4):
+                path = Path(folder) / f'{i}.png'
+                Image.new('RGBA', (64, 64), (i * 50, 0, 0, 255)).save(path)
+                entries.append(dict(source=folder, bindings=[dict(file=path.name, target='char_test.png')]))
+            request = dict(kind='illustration', versions=entries)
+            with patch.object(preview_groups, '_signature', wraps=preview_groups._signature) as digest:
+                self.assertEqual(preview_groups.group(request)['groups'], [])
+                self.assertEqual(digest.call_count, len(entries))
+            (Path(folder) / '1.png').write_bytes((Path(folder) / '0.png').read_bytes())
+            self.assertEqual(preview_groups.group(request)['groups'], [
+                dict(base=0, others=[dict(index=1, match='same')])])
+
     def test_mask_fringe_does_not_hide_local_repaint(self):
         a = Image.new('RGBA',(1024,1024),(90,80,60,255))
         b = Image.new('RGBA',a.size,(91,81,60,255))
