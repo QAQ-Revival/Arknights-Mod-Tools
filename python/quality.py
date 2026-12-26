@@ -86,6 +86,10 @@ def repair_split_edges(rgba):
     Bound only suspect transition texels with an opaque neighbour. Leave
     interior highlights and translucent regions without a reference alone.
     """
+    if rgba.mode == 'RGBA' and 0 < min(rgba.size) and max(rgba.size) <= 2048 and (kernels := _pixel_kernels()):
+        data = ctypes.create_string_buffer(rgba.tobytes(), rgba.width * rgba.height * 4)
+        kernels[1](data, *rgba.size)
+        return Image.frombuffer('RGBA', rgba.size, data, 'raw', 'RGBA', 0, 1)
     alpha = rgba.getchannel('A')
     histogram = alpha.histogram()
     if histogram[255] == rgba.width * rgba.height or not sum(histogram[248:]):
@@ -115,14 +119,36 @@ def repair_split_edges(rgba):
 
 
 @lru_cache(maxsize=1)
-def _spine_kernel():
+def _spine_library():
     if getattr(sys, 'frozen', False):
         dll = Path(sys._MEIPASS) / 'SpineScale.dll'
     else:
         dll = Path(__file__).resolve().parents[1] / 'build/native/SpineScale.dll'
         if not dll.is_file():
             return None  # Source-only tests without the native build.
-    func = ctypes.CDLL(str(dll)).scale_page
+    return ctypes.CDLL(str(dll))
+
+
+@lru_cache(maxsize=1)
+def _pixel_kernels():
+    dll = _spine_library()
+    if not dll or not hasattr(dll, 'count_page_alpha') or not hasattr(dll, 'repair_page_edges'):
+        return None
+    count = dll.count_page_alpha
+    count.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)]
+    count.restype = None
+    repair = dll.repair_page_edges
+    repair.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    repair.restype = None
+    return count, repair
+
+
+@lru_cache(maxsize=1)
+def _spine_kernel():
+    dll = _spine_library()
+    if not dll:
+        return None
+    func = dll.scale_page
     func.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     func.restype = ctypes.c_int
     return func
@@ -136,12 +162,12 @@ def reconstruct(image, size, *, premultiplied=False, split=False, chibi=False):
         image = repair_split_edges(image)
     if image.size == size:
         return image
-    rgba = image.convert('RGBA')
+    rgba = image if image.mode == 'RGBA' else image.convert('RGBA')
     if (chibi or split) and size == spine_size(rgba.size) and (kernel := _spine_kernel()):
         dest = ctypes.create_string_buffer(size[0]*size[1]*4)
         if not kernel(rgba.tobytes(), dest, *rgba.size, int(premultiplied)):
             raise ValueError('Sprite page reconstruction failed')
-        return Image.frombytes('RGBA', size, dest.raw)
+        return Image.frombuffer('RGBA', size, dest, 'raw', 'RGBA', 0, 1)
     rgb = rgba.convert('RGB') if premultiplied else Image.merge('RGB', rgba.convert('RGBa').split()[:3])
     alpha = rgba.getchannel('A')
     def detail(channel):
@@ -244,9 +270,18 @@ def has_straight_alpha(picture):
     # and masks are local to a strip, including on multi-page illustrations.
     transparent = coloured = samples = over = 0
     rows = max(1, (256 * 1024) // max(1, picture.width))
+    kernels = _pixel_kernels() if picture.mode == 'RGBA' else None
+    if kernels:
+        counts = (ctypes.c_uint64 * 4)()
     for top in range(0, picture.height, rows):
         bottom = min(top + rows, picture.height)
         strip = picture if rows >= picture.height else picture.crop((0, top, picture.width, bottom))
+        if kernels:
+            kernels[0](strip.tobytes(), strip.width * strip.height, counts)
+            transparent, coloured, samples, over = counts
+            if coloured > (transparent + (picture.height - bottom) * picture.width) // 100:
+                return True
+            continue
         r, g, b, a = strip.split()
         hist = a.histogram()
         partial = sum(hist[17:240])

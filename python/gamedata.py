@@ -47,17 +47,32 @@ class FlatBuffer:
         return [position + 4 + 4 * index + self.u32(position + 4 + 4 * index) for index in range(self.u32(position))]
 
 
+@lru_cache(maxsize=2)
+def _table_paths(roots):
+    """Keep the small subset of manifest paths that can name a game table, in bundle order."""
+    found = []
+    for relative, paths in (bundle_assets(roots) or {}).values():
+        names = tuple(key for path in paths if (key := path.casefold()).startswith('dyn/gamedata/excel/'))
+        if names:
+            found.append((relative, names))
+    return tuple(found)
+
+
 def table_bytes(roots, name):
     """The data of a game table by its asset name (charword_table), or None."""
-    for relative, paths in (bundle_assets(roots) or {}).values():
-        if not any(path.casefold().startswith('dyn/gamedata/excel/' + name) for path in paths):
+    prefix = 'dyn/gamedata/excel/' + name
+    for relative, paths in _table_paths(tuple(roots)):
+        if not any(path.startswith(prefix) for path in paths):
             continue
         file = next((file for root in roots if (file := checked_file(root, relative)).is_file()), None)
         if file is None:
             continue
         for obj in UnityPy.load(file.read_bytes()).objects:
-            if obj.type.name == 'TextAsset' and obj.read().m_Name.casefold().startswith(name):
-                script = obj.read().m_Script
+            if obj.type.name != 'TextAsset':
+                continue
+            asset = obj.read()
+            if asset.m_Name.casefold().startswith(name):
+                script = asset.m_Script
                 return script.encode('utf-8', 'surrogateescape') if isinstance(script, str) else bytes(script)
     return None
 
@@ -285,6 +300,14 @@ def resource_names(roots):
     devices (token_10032_jesca2_jckshd, trap_024_npcsld), enemies (enemy_1007_slime), and music by
     its asset path (audio/sound_beta_2/music/<set>/<piece>, also with _intro and _loop)."""
     return _resource_names(tuple(roots))
+
+
+def clear_game_cache():
+    """Drop lookups made for the previous game or version."""
+    _table_paths.cache_clear()
+    _forms.cache_clear()
+    _voice_titles.cache_clear()
+    _resource_names.cache_clear()
 
 
 def story_image_titles(roots):

@@ -33,7 +33,11 @@ class Reader:
         return value
 
     def byte(self):
-        return self.take(1)[0]
+        at = self.position
+        if at >= len(self.data):
+            raise ValueError('Spine skeleton ends early')
+        self.position = at + 1
+        return self.data[at]
 
     def signed_byte(self):
         value = self.byte()
@@ -49,19 +53,40 @@ class Reader:
         return struct.unpack('>i', self.take(4))[0]
 
     def float(self):
-        value = struct.unpack('>f', self.take(4))[0]
+        at = self.position
+        if at + 4 > len(self.data):
+            raise ValueError('Spine skeleton ends early')
+        value = struct.unpack_from('>f', self.data, at)[0]
+        self.position = at + 4
         # A rounded time can move a stepped key to the next rendered frame.
         # Preserve the float32 exactly through the renderer's JSON decoder.
         return value if math.isfinite(value) else 0.0
 
+    def floats(self, count):
+        """Read contiguous UV, vertex and deformation keys without slicing per value."""
+        end = self.position + count * 4
+        if count < 0 or end > len(self.data):
+            raise ValueError('Spine skeleton ends early')
+        if count <= 4096:
+            block = struct.unpack_from(f'>{count}f', self.data, self.position)
+            self.position = end
+            return [v if math.isfinite(v) else 0.0 for v in block]
+        # Bound the unpacker's temporary tuple for large or untrusted meshes.
+        values = []
+        while self.position < end:
+            values.extend(self.floats(min(4096, (end - self.position) // 4)))
+        return values
+
     def varint(self, positive=True):
-        result = 0
-        for shift in range(0, 35, 7):
-            value = self.byte()
-            result |= (value & 0x7F) << shift
-            if not value & 0x80:
-                break
-        result &= 0xFFFFFFFF
+        value = self.byte()
+        result = value & 0x7F
+        if value & 0x80:
+            for shift in (7, 14, 21, 28):
+                value = self.byte()
+                result |= (value & 0x7F) << shift
+                if not value & 0x80:
+                    break
+            result &= 0xFFFFFFFF
         if not positive:
             return (result >> 1) ^ -(result & 1)
         return result - (1 << 32) if result & 0x80000000 else result
@@ -172,8 +197,7 @@ def read_skeleton(data):
             item[key] = r.float()
         paths.append(item)
 
-    def floats(count):
-        return [r.float() for _ in range(count)]
+    floats = r.floats
 
     def vertices(count):
         if not r.boolean():
@@ -190,7 +214,15 @@ def read_skeleton(data):
         return values
 
     def shorts():
-        return [r.short() & 0xFFFF for _ in range(r.count(2))]
+        count = r.count(2)
+        # Triangle indexes are unsigned. Leave no unbounded tuple beside the result.
+        values = []
+        while count:
+            length = min(count, 4096)
+            values.extend(struct.unpack_from(f'>{length}H', r.data, r.position))
+            r.position += 2 * length
+            count -= length
+        return values
 
     def attachment(slot_index, key):
         name = ref() or key
@@ -311,6 +343,24 @@ def read_skeleton(data):
         count = r.count()
         return [curve(read(), i == count - 1) for i in range(count)]
 
+    def bone_frames(rotation):
+        # Rotation keys are time/angle, other bone keys are time/x/y.
+        count = r.count()
+        size, fmt = (8, '>ff') if rotation else (12, '>fff')
+        result = []
+        for index in range(count):
+            at = r.position
+            if at + size > len(r.data):
+                raise ValueError('Spine skeleton ends early')
+            values = struct.unpack_from(fmt, r.data, at)
+            r.position = at + size
+            key = {'time': values[0] if math.isfinite(values[0]) else 0.0}
+            key['angle' if rotation else 'x'] = values[1] if math.isfinite(values[1]) else 0.0
+            if not rotation:
+                key['y'] = values[2] if math.isfinite(values[2]) else 0.0
+            result.append(curve(key, index == count - 1))
+        return result
+
     def find_attachment(skin_data, slot, key):
         found = skin_data['attachments'].get(slot, {}).get(key)
         if found is None:
@@ -349,9 +399,9 @@ def read_skeleton(data):
             for _ in range(r.count()):
                 kind = r.byte()
                 if kind == 0:
-                    timelines['rotate'] = frames(lambda: {'time': r.float(), 'angle': r.float()})
+                    timelines['rotate'] = bone_frames(True)
                 elif kind in (1, 2, 3):
-                    timelines[('translate', 'scale', 'shear')[kind - 1]] = frames(lambda: {'time': r.float(), 'x': r.float(), 'y': r.float()})
+                    timelines[('translate', 'scale', 'shear')[kind - 1]] = bone_frames(False)
                 else:
                     raise ValueError('Unknown bone timeline in Spine skeleton')
         if bone_timelines:

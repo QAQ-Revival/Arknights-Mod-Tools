@@ -14,6 +14,55 @@ import bundle_builder
 
 
 class TextureQuality(unittest.TestCase):
+    def test_large_preview_png_has_one_complete_stream_and_exact_rgba(self):
+        import struct
+        import zlib
+        from preview import save_png
+
+        # Odd width and a short last strip. Include invisible colours at the first
+        # and last pixel, and a different alpha on every scanline boundary.
+        size = (1031, 1021)
+        count = size[0] * size[1] * 4
+        data = bytearray((bytes(range(256)) * (count // 256 + 1))[:count])
+        data[:4] = b'\xff\x00\x41\x00'
+        data[-4:] = b'\x25\x08\x99\x00'
+        page = Image.frombytes('RGBA', size, bytes(data))
+        with tempfile.TemporaryDirectory() as path:
+            file = Path(path) / 'page.png'
+            save_png(page, file)
+            with Image.open(file) as image:
+                image.verify()  # CRCs of all chunks.
+            with Image.open(file) as image:
+                self.assertEqual((image.mode, image.size), ('RGBA', size))
+                self.assertEqual(image.tobytes(), bytes(data))
+            stream = zlib.decompressobj()
+            with file.open('rb') as source:
+                source.seek(8)
+                while header := source.read(8):
+                    length, kind = struct.unpack('>I4s', header)
+                    payload = source.read(length)
+                    source.seek(4, 1)
+                    if kind == b'IDAT':
+                        stream.decompress(payload)
+            self.assertTrue(stream.eof)
+            self.assertFalse(stream.unused_data)
+
+    def test_native_edge_filter_matches_pillow_at_coverage_thresholds(self):
+        if not quality._pixel_kernels():
+            self.skipTest('Run tools/build.cjs --scale-only to build the pixel kernels')
+        import random
+        random_bytes = random.Random(143)
+        page = Image.frombytes('RGBA', (97, 83), random_bytes.randbytes(97 * 83 * 4))
+        levels = [0, 16, 17, 127, 239, 240, 247, 248, 249, 254, 255]
+        page.putalpha(Image.frombytes('L', page.size, bytes(random_bytes.choices(levels, k=97 * 83))))
+        original = page.tobytes()
+        with patch.object(quality, '_pixel_kernels', return_value=None):
+            reference = quality.repair_split_edges(page)
+            straight = quality.has_straight_alpha(page)
+        self.assertEqual(quality.repair_split_edges(page).tobytes(), reference.tobytes())
+        self.assertEqual(quality.has_straight_alpha(page), straight)
+        self.assertEqual(page.tobytes(), original)
+
     def test_large_page_fingerprints_preserve_invisible_colour_and_row_order(self):
         for mode in ('RGB', 'RGBA', 'P'):
             image = Image.new(mode, (1027, 1083))

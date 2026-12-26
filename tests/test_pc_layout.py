@@ -5,6 +5,13 @@ import json
 from manifest_fixture import write_root
 from pc_layout import bundle_assets,current_bundles,earlier_bundle_assets,game_roots,relocations,requested_bundles,_bundle_index,_listing,_manifest
 class Paths(unittest.TestCase):
+ def test_multiple_files_of_one_logical_bundle_keep_manifest_order(self):
+  write_root(self.roots[1],'26-12-26',['ui/demo.abcdef.ab','ui/demo.123456.ab','ui/other.ab'],
+             [('first',1),('second',2),('third',0),('fourth',1)],files=False)
+  assets=bundle_assets(self.roots)
+  self.assertEqual(list(assets),['ui/demo.ab','ui/other.ab'])
+  self.assertEqual(assets['ui/demo.ab'],('ui/demo.ab',['first','third','fourth']))
+  self.assertEqual(assets['ui/other.ab'],('ui/other.ab',['second']))
  def setUp(self):
   base=Path(os.environ.get('QAQR_TEST_TMP',tempfile.gettempdir())).resolve()
   self.temp=tempfile.TemporaryDirectory(dir=base);self.root=Path(self.temp.name)
@@ -41,7 +48,8 @@ class Paths(unittest.TestCase):
   downloaded,installed=data/'PersistentData/Bundles',data/'StreamingAssets/AB/Windows'
   self.listing(downloaded,'26-11-13-06-34-18',[]);self.listing(installed,'26-11-22-02-54-32',[])
   self.assertEqual(game_roots(str(exe)),[installed])
-  _listing.cache_clear();self.listing(downloaded,'26-11-23-00-00-00',[])
+  from pc_layout import clear_game_cache
+  self.listing(downloaded,'26-11-23-00-00-00',[]);clear_game_cache()
   self.assertEqual(game_roots(str(exe)),[downloaded,installed])
  def test_generic_suffix_and_download_precedence(self):
   self.file(self.roots[1],'avg/imgs/cg.ab');expected=self.file(self.roots[0],'avg/imgs/cg.ab')

@@ -678,6 +678,19 @@ def run(request, *, payload_sink=None):
     return {'success': True, **({'managedBindingsVersion': 1} if managed is not None else {}), 'kind': 'bundle' if bundles else 'm4a', 'platforms': sorted(platforms), 'plans': plans, 'warnings': warnings, 'matched': sum(p['matched'] for p in plans), 'renamed': sum(p['changed'] for p in plans), 'written': len(selected_ids), 'baselineCount': len(baseline), 'baselineFingerprint': baseline_fingerprint}
 
 
+def reset_game_caches(listings):
+    """A resident worker may outlive a game update or a change of game directory."""
+    import gamedata
+    import pc_layout
+    import preview
+    for contents in listings.values():
+        contents.makers.clear()
+    listings.clear()
+    pc_layout.clear_game_cache()
+    gamedata.clear_game_cache()
+    preview.theme_art.cache_clear()
+
+
 def serve():
     """Previews ask many small questions in a row; importing UnityPy alone takes most of a second.
     With --serve the worker answers one JSON line per request on stdin, in order, until stdin closes.
@@ -685,6 +698,7 @@ def serve():
     the next requests (the few most recent), so writing an item does not read the source again."""
     import preview
     listings = {}
+    game = None
     for line in sys.stdin.buffer:
         if not line.strip():
             continue
@@ -692,12 +706,16 @@ def serve():
         try:
             message = json.loads(line.decode("utf-8"))
             request = message["request"]
-            if request.get("action") not in ("preview-index", "preview-extract", "preview-warm", "review-import"):
+            if request.get("action") not in ("preview-index", "preview-extract", "preview-warm", "review-import", "operator-parts"):
                 raise ValueError("Only previews are served")
             with contextlib.redirect_stdout(sys.stderr):
-                if request["action"] == "review-import":
-                    import import_review
-                    result = import_review.run(request)
+                if "gameVersion" in request:
+                    current = (request.get("gamePath"), request["gameVersion"])
+                    if game is not None and current != game:
+                        reset_game_caches(listings)
+                    game = current
+                if request["action"] in ("review-import", "operator-parts"):
+                    result = run(request)
                 elif request["action"] == "preview-warm":
                     # Requests share one worker. Only warm the file listings here:
                     # unpacking the game's full asset index and profession table

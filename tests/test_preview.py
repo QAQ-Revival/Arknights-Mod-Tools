@@ -44,6 +44,18 @@ def skeleton(version='3.8.99', tail=b''):
 
 
 class SpineFiles(unittest.TestCase):
+    def test_vertex_blocks_preserve_float32_and_reject_short_inputs(self):
+        values = [0.1, -1.25, 99.5] * 1400
+        raw = floats(*values)
+        reader = spine.Reader(raw + floats(float('nan'), float('inf')) + b'\x01')
+        self.assertEqual(floats(*reader.floats(len(values))), raw)
+        self.assertEqual(reader.floats(2), [0., 0.])
+        self.assertEqual(reader.varint(), 1)
+        with self.assertRaisesRegex(ValueError, 'ends early'):
+            reader.floats(1)
+        with self.assertRaisesRegex(ValueError, 'ends early'):
+            spine.Reader(b'\x80').varint()
+
     def test_string_can_end_at_the_last_byte_of_an_event_timeline(self):
         self.assertEqual(spine.Reader(b'\x04end').string(), 'end')
         self.assertEqual(spine.Reader(b'\x01').string(), '')

@@ -47,11 +47,14 @@ const includes = ['/I../vendor/minhook/include', '/I../vendor/minhook/src', '/I.
 const common = ['/std:c++20', '/EHsc', ...includes];
 const cnn = require('./spine-kernel.cjs');
 cnn.weights(build);
-compile(['../native/spine_scale.cpp'], [...common, '/I.', '/LD', '/Fenative/SpineScale.dll', '/link', '/Brepro']);
+compile(['../native/spine_scale.cpp', '../native/lz4ak.cpp', '../native/preview_pixels.cpp'], [...common, '/I.', '/LD', '/Fenative/SpineScale.dll', '/link', '/Brepro']);
 if (process.argv.includes('--scale-only')) process.exit(0);
 const hookSources = ['buffer.c', 'hook.c', 'trampoline.c', 'hde/hde64.c'].map(file => '../vendor/minhook/src/' + file);
 compile(hookSources, [...includes, '/c']);
-const hookObjects = fs.readdirSync(objects).filter(file => file.endsWith('.obj')).map(file => path.join('native', file));
+// Preserve the runtime's existing object set. The new decoders belong only to the offline worker.
+const hookObjects = fs.readdirSync(objects)
+  .filter(file => file.endsWith('.obj') && file !== 'lz4ak.obj' && file !== 'preview_pixels.obj')
+  .map(file => path.join('native', file));
 compile(['../native/manifest.cpp', '../native/runtime.cpp', '../native/window.cpp', '../native/input.cpp'], [...common, '/LD', '/Fe../dist/loader/ArkRuntime.dll', ...hookObjects, '/link', '/Brepro']);
 compile(['../native/manifest.cpp', '../native/validation.cpp', '../native/launcher.cpp'], [...common, '/Fe../dist/loader/ArkLoader.exe', '/link', '/Brepro']);
 if (process.argv.includes('--test')) {
@@ -100,5 +103,5 @@ for (const entry of fs.readdirSync(dist, { recursive: true, withFileTypes: true 
   if (/fmod|M4ALauncher|Bootstrapper\.dll/i.test(relative)) throw Error('Opaque or unused audio binary in output: ' + relative);
   inventory[relative] = hash(file);
 }
-fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v7', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'partial-bindings-v1', 'content-preview-v1', 'preview-serve-v1', 'resource-names-v1'], files: inventory }, null, 2));
+fs.writeFileSync(path.join(dist, 'component.json'), JSON.stringify({ schemaVersion: 1, protocol: 1, source: pins.repository, sourceCommit, sourceDirty, dependencies, buildStatus: 'compiled', gameRuntimeValidated: false, capabilities: ['current-pc-bundle-rebuild', 'incremental-bundle-validation-v1', 'manifest-error-v1', 'incremental-bundle-build-v7', 'texture-hd-v1', 'in-place-bundle-build-v1', 'assetbundle-file-redirection', 'single-mod-reload-v2', 'multi-mod-reload-v1', 'aspect-window-resize-v1', 'raw-mouse-coalesce-v1', 'binding-check-v1', 'partial-bindings-v1', 'content-preview-v1', 'preview-serve-v1', 'preview-operator-parts-v1', 'resource-names-v1'], files: inventory }, null, 2));
 console.log('Built source-controlled loader and offline worker; no game executed.');

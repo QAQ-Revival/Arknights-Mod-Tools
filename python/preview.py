@@ -200,9 +200,29 @@ def resolver(objects):
     return resolve
 
 
-def bundle_models(trees, resolve):
+def object_name(obj):
+    """UnityPy can read the name without unpacking Sprite meshes or binary TextAsset scripts."""
+    peek = getattr(obj, 'peek_name', None)
+    name = peek() if peek is not None else None
+    return name if name is not None else obj.read().m_Name
+
+
+def material_textures(obj, cache):
+    if obj.path_id not in cache:
+        cache[obj.path_id] = dict(obj.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', []))
+    return cache[obj.path_id]
+
+
+def bundle_models(trees, resolve, materials=None):
     """Resolve the actual material references. A battle page and a full
     illustration frequently have the same texture name in a skinpack."""
+    if materials is None:
+        materials = {}
+    owners = {}
+    for tree in trees.values():
+        reference = tree.get('skeletonDataAsset')
+        if isinstance(reference, dict):
+            owners.setdefault(reference.get('m_PathID'), tree.get('m_GameObject'))
     for oid, tree in trees.items():
         skeleton = resolve(tree.get('skeletonJSON'), 'TextAsset')
         if skeleton is None:
@@ -216,16 +236,18 @@ def bundle_models(trees, resolve):
             pages = []
             for material_ref in atlas_tree.get('materials', []):
                 material = resolve(material_ref, 'Material')
-                textures = dict(material.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', [])) if material else {}
+                textures = material_textures(material, materials) if material else {}
                 main = resolve(textures.get('_MainTex', {}).get('m_Texture'), 'Texture2D')
                 if main is None:
                     continue
                 alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
                 pages.append((main, alpha))
             atlases.append((atlas, pages))
-        name = re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', skeleton.read().m_Name, flags=re.I)
-        owner = resolve(next((value.get('m_GameObject') for value in trees.values() if value.get('skeletonDataAsset', {}).get('m_PathID') == oid), None), 'GameObject')
-        direction = owner.read().m_Name if owner is not None and owner.read().m_Name.lower() in ('front', 'back') else ''
+        name = re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', object_name(skeleton), flags=re.I)
+        owner = resolve(owners.get(oid), 'GameObject')
+        direction = object_name(owner) if owner is not None else ''
+        if direction.lower() not in ('front', 'back'):
+            direction = ''
         label = (direction.lower() + '_' if direction else '') + name
         yield oid, label, skeleton, atlases
 
@@ -252,13 +274,13 @@ def portrait_groups(tree, resolve):
         # One sprite group is one variant. Where no face rectangle exists
         # the other sprites replace the entire figure, even in old bundles
         # which omit isWholeBody or leave it false on every expression.
-        body = next((part for part in entries if not part[2] and not EXPRESSION.fullmatch(part[0].read().m_Name)), entries[0])
+        body = next((part for part in entries if not part[2] and not EXPRESSION.fullmatch(object_name(part[0]))), entries[0])
         faces, numbers = [], set()
         for index, part in enumerate(entries, 1):
             if part is body:
                 continue
             sprite, alpha, whole = part
-            name = sprite.read().m_Name
+            name = object_name(sprite)
             match = EXPRESSION.fullmatch(name) or re.search(r'_(\d+)$', name)
             number = int(match[1]) if match else index
             while not number or number in numbers:
@@ -280,6 +302,8 @@ def game_character_bundles(roots, ids):
             if not folder.is_dir():
                 continue
             for file in folder.glob('*.ab'):
+                if not file.name.casefold().startswith(prefixes):
+                    continue
                 stem = logical_stem(file).casefold()
                 if not any(stem == prefix or stem.startswith(prefix if prefix.endswith('_') else prefix + '_') for prefix in prefixes):
                     continue
@@ -354,7 +378,7 @@ def model_resources(relative, skeleton, atlases, replacements=None):
             # The original may use a separate mask while the Mod supplies full RGBA.
             page.fallback_alpha = page.alpha is not None and page.alpha.origin == 'game'
             return page
-        return Resource(obj.read().m_Name, relative, origin='game' if replacements else 'mod', obj=obj, alpha=alpha)
+        return Resource(object_name(obj), relative, origin='game' if replacements else 'mod', obj=obj, alpha=alpha)
     return {'skeleton': part(skeleton),
             'atlases': [(part(atlas), [part(main, part(alpha) if alpha else None) for main, alpha in pages])
                         for atlas, pages in atlases]}
@@ -371,7 +395,54 @@ def wav_length(resource):
 
 
 def save_png(picture, file):
-    picture.save(file, format='PNG', compress_level=1)
+    # Keep Pillow's metadata and colour handling for all but plain, large RGBA pages.
+    if (picture.mode != 'RGBA' or picture.info or picture.width * picture.height < 1024 * 1024
+            or max(picture.size) > 32768 or not isinstance(file, (str, Path))):
+        picture.save(file, format='PNG', compress_level=1)
+        return
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    import struct
+    import zlib
+
+    def compress(data, last):
+        # Independent raw DEFLATE segments. Sync flush ends on a byte boundary
+        # with BFINAL clear. Only the final segment terminates the PNG's stream.
+        enc = zlib.compressobj(1, wbits=-15)
+        return enc.compress(data) + enc.flush(zlib.Z_FINISH if last else zlib.Z_SYNC_FLUSH)
+
+    def chunk(kind, data):
+        out.write(struct.pack('>I', len(data)))
+        out.write(kind)
+        out.write(data)
+        out.write(struct.pack('>I', zlib.crc32(data, zlib.crc32(kind))))
+
+    width, height = picture.size
+    stride = width * 4
+    rows = max(1, (1024 * 1024) // (stride + 1))
+    workers = min(4, os.cpu_count() or 1)
+    with open(file, 'wb') as out, ThreadPoolExecutor(max_workers=workers) as pool:
+        out.write(b'\x89PNG\r\n\x1a\n')
+        chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
+        chunk(b'IDAT', b'\x78\x01')  # One zlib header and one Adler-32 for the entire page.
+        pending = deque()
+        checksum = 1
+        for top in range(0, height, rows):
+            bottom = min(height, top + rows)
+            # Leave filter byte 0 before every scanline, including fully transparent RGB.
+            raw = memoryview(picture.crop((0, top, width, bottom)).tobytes())
+            data = bytearray((bottom - top) * (stride + 1))
+            for row in range(bottom - top):
+                start = row * (stride + 1) + 1
+                data[start:start + stride] = raw[row * stride:(row + 1) * stride]
+            pending.append(pool.submit(compress, data, bottom == height))
+            checksum = zlib.adler32(data, checksum)
+            if len(pending) >= workers:
+                chunk(b'IDAT', pending.popleft().result())
+        for future in pending:
+            chunk(b'IDAT', future.result())
+        chunk(b'IDAT', struct.pack('>I', checksum))
+        chunk(b'IEND', b'')
 
 
 def skeleton_data(resource):
@@ -381,14 +452,16 @@ def skeleton_data(resource):
     return spine.read_skeleton(data)
 
 
-def bundle_picture_pairs(objects, resolve, excluded):
+def bundle_picture_pairs(objects, resolve, excluded, material_cache=None):
     """Explicit material links may use a smaller mask. A name alone is only
     evidence for a unique, same-size pair with neither texture spoken for."""
+    if material_cache is None:
+        material_cache = {}
     materials, sprite_textures = {}, {}
     reserved = set(excluded)
     for oid, obj in objects.items():
         if obj.type.name == 'Material':
-            textures = dict(obj.read_typetree().get('m_SavedProperties', {}).get('m_TexEnvs', []))
+            textures = material_textures(obj, material_cache)
             alpha = resolve(textures.get('_AlphaTex', {}).get('m_Texture'), 'Texture2D')
             if alpha is not None:
                 reserved.add(alpha.path_id)
@@ -866,7 +939,7 @@ class Contents:
                 objects = asset.objects
                 views = camera_views(objects, bundle_trees(objects), resolver(objects))
                 for oid, view in views.items():
-                    if key(re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', objects[oid].read().m_Name, flags=re.I)) == key(label):
+                    if key(re.sub(r'\.(?:skel|json)(?:\.txt)?$', '', object_name(objects[oid]), flags=re.I)) == key(label):
                         return view
         return None
 
@@ -925,9 +998,10 @@ class Contents:
             views = camera_views(objects, trees, resolve)
 
             used = set()
-            for oid, label, skeleton, atlases in bundle_models(trees, resolve):
+            materials = {}
+            for oid, label, skeleton, atlases in bundle_models(trees, resolve, materials):
                 if not atlases or any(not pages for _, pages in atlases):
-                    self.warnings.append({'code': 'incompleteModel', 'file': relative, 'asset': skeleton.read().m_Name})
+                    self.warnings.append({'code': 'incompleteModel', 'file': relative, 'asset': object_name(skeleton)})
                     continue
                 used.add(skeleton.path_id)
                 for atlas, pages in atlases:
@@ -945,13 +1019,13 @@ class Contents:
                     if mask is not None:
                         portrait_masks.add(mask.path_id)
                     portrait_masks.update(alpha.path_id for _, _, alpha, _ in faces if alpha is not None)
-                name = groups[0][1].read().m_Name
+                name = object_name(groups[0][1])
                 self.add({'id': item_id('portrait', relative, oid), 'kind': 'portrait', 'name': re.sub(r'\$\d+$', '', name), 'category': 'storyPortrait', 'source': relative, 'origin': 'mod' if self.root else 'game', 'variants': len(groups)},
                          lambda out, groups=groups: self.write_portrait(out, groups))
-            alphas, sprite_textures = bundle_picture_pairs(objects, resolve, used | portrait_masks)
+            alphas, sprite_textures = bundle_picture_pairs(objects, resolve, used | portrait_masks, materials)
             for main_id, alpha in alphas.items():
                 main = objects[main_id]
-                resource = Resource(main.read().m_Name + '.png', relative, obj=main, alpha=Resource('', relative, obj=alpha))
+                resource = Resource(object_name(main) + '.png', relative, obj=main, alpha=Resource('', relative, obj=alpha))
                 self.add({'id': item_id('picture', relative, main_id), 'kind': 'image', 'name': resource.name, 'category': category(resource.name), 'subject': subject(resource.name), 'source': relative, 'origin': 'mod' if self.root else 'game', 'alpha': True},
                          lambda out, resource=resource: self.write_picture(out, resource))
             for oid, obj in sorted(objects.items(), key=lambda entry: (entry[1].type.name, entry[0])):
@@ -962,11 +1036,12 @@ class Contents:
                 # A sprite of a picture listed with its alpha merged is that picture again.
                 if kind == 'Sprite' and sprite_textures.get(oid) in alphas:
                     continue
-                name = obj.read().m_Name
+                clip = obj.read() if kind == 'AudioClip' else None
+                name = clip.m_Name if clip is not None else object_name(obj)
                 entry = {'id': item_id('object', relative, oid), 'kind': {'Texture2D': 'image', 'Sprite': 'image', 'TextAsset': 'text', 'AudioClip': 'audio'}[kind], 'name': name, 'type': kind, 'source': relative, 'origin': 'mod' if self.root else 'game', 'bundleObject': True}
                 if kind == 'AudioClip':
                     # The clip's own record of its length lists it without decoding it.
-                    entry['length'] = round(float(obj.read().m_Length or 0), 3)
+                    entry['length'] = round(float(clip.m_Length or 0), 3)
                     title = self.voice_title(relative, name)
                     if title:
                         entry['title'] = title
@@ -1015,7 +1090,7 @@ class Contents:
                                 continue
                             if primary and texture.path_id not in primary:
                                 continue
-                            name = texture.read().m_Name
+                            name = object_name(texture)
                             if ALPHA.search(name):
                                 continue
                             self.add({'id': item_id('effect', bundle, texture.path_id), 'kind': 'image', 'category': 'effect',

@@ -50,6 +50,16 @@ def flatbuffer(root):
 
 
 class ResourceNames(unittest.TestCase):
+    def test_reloading_the_same_game_discards_its_previous_table_paths(self):
+        gamedata.clear_game_cache()
+        self.addCleanup(gamedata.clear_game_cache)
+        listing = {'v1': ('first.ab', ['other', 'Dyn/GameData/Excel/charword_table'])}
+        with patch.object(gamedata, 'bundle_assets', return_value=listing):
+            self.assertEqual(gamedata._table_paths(('game',)), (('first.ab', ('dyn/gamedata/excel/charword_table',)),))
+            listing.clear()
+            gamedata.clear_game_cache()
+            self.assertEqual(gamedata._table_paths(('game',)), ())
+
     def read(self, tables):
         gamedata._resource_names.cache_clear()
         self.addCleanup(gamedata._resource_names.cache_clear)

@@ -71,17 +71,37 @@ def read_manifest(data):
         if not offset:
             return []
         position = table + offset + u32(table + offset)
-        return [position + 4 + 4 * index + u32(position + 4 + 4 * index) for index in range(u32(position))]
+        start = position + 4
+        end = start + u32(position) * 4
+        if end > len(buf):
+            raise ValueError('Truncated manifest table vector')
+        return (at + offset for at, (offset,) in zip(range(start, end, 4), struct.iter_unpack('<I', buf[start:end])))
     root = u32(0)
     bundles = [string(table, 0) for table in tables(root, 1)]
     assets = {}
+    # Asset rows share a handful of vtables. Read each layout once and resolve
+    # each owning bundle on its first appearance, preserving asset and bundle order.
+    slots = {}
+    paths = [None] * len(bundles)
+    signed = struct.Struct('<i').unpack_from
     for table in tables(root, 2):
-        offset = field(table, 1)
-        index = struct.unpack_from('<i', buf, table + offset)[0] if offset else 0
-        path = string(table, 3)
-        if path and 0 <= index < len(bundles) and bundles[index]:
+        vtable = table - signed(buf, table)[0]
+        offsets = slots.get(vtable)
+        if offsets is None:
+            offsets = slots[vtable] = (field(table, 1), field(table, 3))
+        owner, name = offsets
+        if not name:
+            continue
+        index = signed(buf, table + owner)[0] if owner else 0
+        at = table + name
+        at += u32(at)
+        path = bytes(buf[at + 4:at + 4 + u32(at)]).decode('utf-8')
+        if not path or not 0 <= index < len(bundles) or not bundles[index]:
+            continue
+        if paths[index] is None:
             logical = logical_path(bundles[index])
-            assets.setdefault(logical.casefold(), (logical, []))[1].append(path)
+            paths[index] = assets.setdefault(logical.casefold(), (logical, []))[1]
+        paths[index].append(path)
     return assets
 
 
@@ -260,6 +280,13 @@ def _bundle_index(root_values):
     return tuple(found.values())
 
 
+def clear_game_cache():
+    """The same install path can contain a different hot update after a game patch."""
+    _listing.cache_clear()
+    _manifest.cache_clear()
+    _bundle_index.cache_clear()
+
+
 def requested_bundles(roots, requested):
     found = {}
     unresolved = []
@@ -317,7 +344,8 @@ def current_bundles(roots, ids, requested=()):
                 continue
             iterator = directory.rglob('*.ab') if category.startswith('refs/') else directory.glob('*.ab')
             for file in iterator:
-                if not ids.intersection(match.lower() for match in CHARACTER.findall(logical_stem(file))):
+                # Neither the .ab extension nor a six-digit content tag can hold a character id.
+                if not any(match.lower() in ids for match in CHARACTER.findall(file.name)):
                     continue
                 relative = file.relative_to(root).as_posix()
                 checked_file(root, relative)
