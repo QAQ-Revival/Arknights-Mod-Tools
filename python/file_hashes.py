@@ -11,10 +11,12 @@ import ctypes
 import hashlib
 import msvcrt
 import os
+import tempfile
 from ctypes import wintypes
 
 GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL = 0x80000000, 1, 3, 0x80
-FSCTL_READ_FILE_USN_DATA = 0x900EB
+GENERIC_WRITE, FILE_SHARE_DELETE, CREATE_NEW = 0x40000000, 4, 1
+FSCTL_READ_FILE_USN_DATA, FSCTL_WRITE_USN_CLOSE_RECORD = 0x900EB, 0x900EF
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 
 
@@ -60,11 +62,39 @@ def _plain(file):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def write_bundle(temporary, data, publish):
+    """Keep other writers out from creation through the rename and the final stamp.
+    A later open by name could see another file and give it the digest of our bytes."""
+    handle = kernel32.CreateFileW(str(temporary), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  None, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None)
+    if handle in (None, INVALID_HANDLE):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
+        stream.flush()
+        publish()
+        # A regular close changes the USN. Ask NTFS to record it while the writer
+        # still holds this exact file. Without a stable record the loader hashes it.
+        usn, size = ctypes.c_longlong(), wintypes.DWORD()
+        if kernel32.DeviceIoControl(handle, FSCTL_WRITE_USN_CLOSE_RECORD, None, 0, ctypes.byref(usn),
+                                    ctypes.sizeof(usn), ctypes.byref(size), None) and size.value == 8 and usn.value > 0:
+            stamp = _stamp(handle)
+            if stamp and stamp.endswith(':' + str(usn.value)):
+                return stamp
+    return None
+
+
 class FileHashes:
     """SHA-256 of files, read from the file only when it is not the one remembered."""
 
     def __init__(self, store=None):
         self.store, self.known, self.used, self.read = store, {}, {}, 0
+        self.verified = set()
         if store:
             if os.path.islink(store):
                 raise ValueError('Linked hash store is not supported')
@@ -91,6 +121,7 @@ class FileHashes:
         # Writers are kept out between taking the stamp and the end of the reading it stands for.
         handle = kernel32.CreateFileW(str(file), GENERIC_READ, FILE_SHARE_READ, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
         if handle in (None, INVALID_HANDLE):
+            self.read += 1
             return _plain(file)
         try:
             stamp = _stamp(handle)
@@ -109,7 +140,35 @@ class FileHashes:
             self.read += 1
             if stamp:
                 self.known[stamp] = self.used[stamp] = value
+                if os.fspath(file).lower().endswith('.ab'):
+                    self.verified.add(value + '\t' + stamp)
             return value
+
+    def written(self, stamp, digest):
+        if stamp:
+            self.verified.add(digest + '\t' + stamp)
+
+    def share_verified(self, cache):
+        """Only share bundles hashed or written under a lock in this build. The
+        worker's persisted hash store is not evidence for the loader. The loader
+        checks every current stamp itself and prunes records for obsolete files."""
+        if not self.verified or cache.is_symlink():
+            return
+        try:
+            try:
+                previous = set(cache.read_bytes().split(b'\n'))
+            except FileNotFoundError:
+                previous = set()
+            previous.discard(b'')
+            added = {line.encode('ascii') for line in self.verified} - previous
+            if not added:
+                return
+            with tempfile.NamedTemporaryFile(dir=cache.parent, delete_on_close=False) as stream:
+                stream.writelines(line + b'\n' for line in sorted(previous | added))
+                stream.close()
+                os.replace(stream.name, cache)
+        except OSError:
+            pass  # The loader can verify any missing entries by reading their bytes.
 
     def save(self, *, only_used):
         """A build of the whole library keeps what it met, so the store does not grow with files that are gone."""

@@ -67,6 +67,38 @@ def spine_library(root, names):
 
 
 class ScopedReload(unittest.TestCase):
+    def test_renamed_deployments_keep_bundles_and_refresh_ownership_with_loose_files(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game, source, records, _, rebuilt = spine_library(root, ('a', 'char_002_amiya'))
+            bound = source / 'old_id'
+            bound.mkdir()
+            (source / 'a.skel').rename(bound / 'a.skel')
+            manifest = '.qaqr-resources.json'
+            (source / manifest).unlink()
+            (bound / manifest).write_text(json.dumps({'schemaVersion': 1, 'resources': [
+                {'file': 'a.skel', 'target': 'a.skel', 'bundle': 'skinpack/a.ab'}]}))
+            loose = source / 'loose'
+            loose.mkdir()
+            (source / 'char_002_amiya.skel').rename(loose / 'char_002_amiya.skel')
+            output = root / 'work/PC-Bundles'
+            request = {'source': str(source), 'gamePath': str(game), 'output': str(output)}
+            with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
+                initial = build_bundles(request)
+                self.assertEqual(initial['rebuildReasons'], {'noEntry': 2})
+                (output / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': initial['bundles']}))
+                (output / 'bundle-index.partial.jsonl').unlink()
+                rebuilt.clear()
+                bound.rename(source / 'new_id')
+                loose.rename(source / 'other_id')
+                result = build_bundles(request)
+                self.assertEqual((result['reusedBundleCount'], result['rebuildReasons'], rebuilt), (2, {}, []))
+                self.assertEqual(sorted(entry['inputs'] for entry in result['bundles']),
+                                 [['new_id/a.skel'], ['other_id/char_002_amiya.skel']])
+                (source / 'new_id/a.skel').write_bytes(b'edited')
+                edited = build_bundles(request)
+                self.assertEqual((edited['rebuildReasons'], rebuilt), ({'inputsChanged': 1}, ['a.ab']))
+
     def test_splitting_a_mod_reuses_the_same_inputs_but_changes_reload_ownership(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
             root = Path(directory)
@@ -408,8 +440,11 @@ class ScopedReload(unittest.TestCase):
                     first = build_bundles(request)
                     self.assertEqual((sorted(rebuilt), first['filesRead']), (['a.ab', 'b.ab', 'c.ab'], 6), 'Every original and resource is read once')
                     finish(first)
-                    # The bundles just written are read once, like any file met for the first time.
-                    self.assertEqual(build_bundles(request)['filesRead'], 3)
+                    # The loader cache covers both the originals and the newly published bundles.
+                    verified = (output / '.qaqr-verified.tsv').read_text().splitlines()
+                    self.assertCountEqual([line.split('\t')[0] for line in verified],
+                                          [item[key] for item in first['bundles'] for key in ('sourceSha256', 'replacementSha256')])
+                    self.assertEqual(build_bundles(request)['filesRead'], 0)
                     before = state(); rebuilt.clear()
                     unchanged = build_bundles(request)
                     self.assertEqual((unchanged['filesRead'], unchanged['reusedBundleCount'], rebuilt, state()), (0, 3, [], before))
@@ -425,7 +460,7 @@ class ScopedReload(unittest.TestCase):
                     # A dry run remembers nothing and writes nothing.
                     kept = store.read_bytes()
                     checked = build_bundles({key: value for key, value in request.items() if key != 'output'} | {'dryRun': True, 'cacheDirectory': str(output)})
-                    self.assertEqual((checked['bundleCount'], checked['filesRead'], store.read_bytes(), state()), (3, 1, kept, after))
+                    self.assertEqual((checked['bundleCount'], checked['filesRead'], store.read_bytes(), state()), (3, 0, kept, after))
                     # A Mod that leaves takes its bundle with it; the others stay as they are.
                     (source / 'c.skel').unlink()
                     (source / '.qaqr-resources.json').write_text(json.dumps({'schemaVersion': 1, 'resources': [

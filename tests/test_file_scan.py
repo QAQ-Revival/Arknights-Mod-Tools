@@ -1,4 +1,5 @@
 """Looking through a deployment lists each directory once and refuses links."""
+import hashlib
 import json
 import os
 import subprocess
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
-from file_hashes import FileHashes
+from file_hashes import FileHashes, write_bundle
 from pc_layout import RESOURCE_MANIFEST, checked_file, read_bindings
 from worker import source_files
 
@@ -84,6 +85,41 @@ class Scan(unittest.TestCase):
         self.assertEqual((again.digest(file), again.read), (value, 1))
         file.write_bytes(b'other')
         self.assertNotEqual(again.digest(file), value)
+
+    def test_the_loader_only_inherits_measurements_from_this_build(self):
+        original, store, cache = self.root / 'a.ab', str(self.root / 'hashes.tsv'), self.root / '.qaqr-verified.tsv'
+        original.write_bytes(b'original')
+        prior = FileHashes(store)
+        value = prior.digest(original)
+        if not prior.used:
+            self.skipTest('This volume has no change journal to remember files by')
+        prior.save(only_used=True)
+        old = FileHashes(store)
+        self.assertEqual((old.digest(original), old.read), (value, 0))
+        old.share_verified(cache)
+        self.assertFalse(cache.exists(), 'A hash loaded from the worker store does not prove a loader check')
+        prior.share_verified(cache)
+        checked = FileHashes()
+        checked.learn(cache)
+        self.assertEqual((checked.digest(original), checked.read), (value, 0))
+
+    def test_a_different_file_cannot_inherit_the_writers_digest(self):
+        temporary, target, other = (self.root / name for name in ('a.new', 'a.ab', 'other.ab'))
+        other.write_bytes(b'edited')
+        def swap():
+            os.replace(temporary, target)
+            target.rename(self.root / 'moved.ab')
+            os.replace(other, target)
+        stamp = write_bundle(temporary, b'bundle', swap)
+        worker, cache = FileHashes(), self.root / '.qaqr-verified.tsv'
+        worker.written(stamp, hashlib.sha256(b'bundle').hexdigest())
+        worker.share_verified(cache)
+        checked = FileHashes()
+        checked.learn(cache)
+        self.assertEqual((checked.digest(target), checked.read), (hashlib.sha256(b'edited').hexdigest(), 1))
+        with patch('file_hashes._stamp', return_value=None):
+            self.assertIsNone(write_bundle(temporary, b'next', lambda: os.replace(temporary, target)))
+        self.assertEqual(target.read_bytes(), b'next')
 
 
 if __name__ == '__main__':

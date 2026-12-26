@@ -19,7 +19,7 @@ from UnityPy.enums import TextureFormat
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files
 from quality import art_size, bundle_quality, has_straight_alpha, page_enabled, pc_page, reconstruct, spine_size
 from texture_pairs import companions, read_rgba, scaled, stock_effect, use_mask
-from file_hashes import FileHashes
+from file_hashes import FileHashes, write_bundle
 from pc_layout import CHARACTER, bundle_assets, character_hints, checked_file, current_bundles, earlier_bundle_assets, game_roots, game_version, read_bindings, relative_path, relocations
 
 MAX_BUNDLES = 4096
@@ -55,13 +55,17 @@ def unhindered(action):
             time.sleep(0.05 * (attempt + 1))
 
 
-def place(target, write):
+def place(target, write=None, *, bundle=None):
     """A file appears under its name complete, or not at all."""
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + '.new')
     temporary.unlink(missing_ok=True)
+    def publish():
+        unhindered(lambda: os.replace(temporary, target))
+    if bundle is not None:
+        return write_bundle(temporary, bundle, publish)
     write(temporary)
-    unhindered(lambda: os.replace(temporary, target))
+    publish()
 
 
 # A library build makes each bundle on its own, so several are made at once, each in a process of
@@ -371,8 +375,8 @@ def build_one(task):
         elif actual.m_Script.encode("utf-8", "surrogateescape") != signature:
             raise ValueError("Spine byte round-trip check failed")
     replacement = 'bundles/' + relative
-    place(Path(task['stage']) / replacement, lambda temporary: temporary.write_bytes(encoded))
-    return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(),
+    stamp = place(Path(task['stage']) / replacement, bundle=encoded)
+    return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(), "_writtenStamp": stamp,
             "textureLayout": 7, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
@@ -497,17 +501,24 @@ def input_fingerprint(items, source, hash_file, approved_pairs):
     return input_fingerprints(items, source, hash_file, approved_pairs)[0]
 
 
-def cached_bundle(cache, relative, original_hash, fingerprints, hash_file=digest):
-    for entry, directory in cache.get(relative.casefold(), []):
+def cached_bundle(previous, original_hash, fingerprints, hash_file=digest):
+    """A usable entry, or the reason the closest match could not be reused."""
+    reason = 'gameBundleChanged' if previous else 'noEntry'
+    for entry, directory in previous:
         try:
-            if entry.get('inputFingerprint') not in fingerprints or entry['sourceSha256'] != original_hash:
+            if entry['sourceSha256'] != original_hash:
                 continue
+            if entry.get('inputFingerprint') not in fingerprints:
+                if reason != 'invalidOutput':
+                    reason = 'inputsChanged'
+                continue
+            reason = 'invalidOutput'
             file = checked_file(directory, entry['replacement'])
             if file.is_file() and hash_file(file) == entry['replacementSha256']:
-                return {**entry, 'inputFingerprint': fingerprints[0]}, file
+                return ({**entry, 'inputFingerprint': fingerprints[0]}, file), None
         except (KeyError, TypeError, ValueError, OSError):
             continue  # An unusable entry is rebuilt like a missing one.
-    return None
+    return None, reason
 
 
 def build_bundles(request):
@@ -722,6 +733,7 @@ def _build(request, hashes, pool):
         loaded = []
         reused = []
         fingerprints = {}
+        reasons = {}
         matches = {item['file']: [] for item in resources if not scoped or (item['bundle'] and item['bundle'].casefold() in affected)}
         removed = []
         selected_originals = current_bundles(roots, set() if scoped or (resources and fully_bound) else ids, requested)
@@ -771,9 +783,13 @@ def _build(request, hashes, pool):
             selected = None
             if not fully_bound:
                 selected, items = select_inputs(relative, targets_of(relative, original, before_hash))
-            previous = cache.get(relative.casefold()) if fully_bound else ()
+            # Loose files have been matched above. An unrelated loose file must
+            # not prevent recognition of a renamed Mod in this bundle.
+            previous = cache.get(relative.casefold(), ())
             fingerprints[relative] = input_fingerprints(items, source, hash_resource, approved_pairs, previous)
-            cached = cached_bundle(cache, relative, before_hash, fingerprints[relative], hash_file)
+            cached, reason = cached_bundle(previous, before_hash, fingerprints[relative], hash_file)
+            if not cached:
+                reasons[relative] = reason
             if cached and not dry_run:
                 entry = cached[0]
                 # Use the worker's recorded target names. In particular, a
@@ -787,19 +803,23 @@ def _build(request, hashes, pool):
                 layout = entry.get('textureLayout')
                 model = any(name.lower().startswith(('front_', 'back_', 'build_')) and name.lower().endswith('.png')
                             for name in entry.get('resources', []))
-                if (entry.get('quality', True) != quality(relative) or bool(entry.get('originalHD')) != original_hd(relative) or
-                        (layout not in (3, 4, 5, 6, 7) and affected_pages) or (layout == 3 and split_chibi) or
+                if entry.get('quality', True) != quality(relative) or bool(entry.get('originalHD')) != original_hd(relative):
+                    reasons[relative] = 'qualityChanged'
+                    cached = None
+                elif ((layout not in (3, 4, 5, 6, 7) and affected_pages) or (layout == 3 and split_chibi) or
                         (layout != 7 and model and (layout != 6 or any(
                             i['key'].startswith(('front_', 'back_', 'build_')) and i['key'].endswith(('.skel', '.atlas'))
                             for i in items)) and any(page_enabled(entry.get('quality', True), n)
                          for n in entry['resources'] if n.lower().startswith(('front_', 'back_', 'build_')) and n.lower().endswith('.png'))) or
                         (layout in (3, 4) and model and items)):
+                    reasons[relative] = 'textureLayoutChanged'
                     cached = None
             if (cached and not dry_run and cached[0].get('textureLayout') not in (2, 3, 4, 5, 6, 7)
                     and any('char_' in i['key'] and i['key'].endswith('.png') for i in items)):
                 # A v1 build did not extract embedded alpha for split game
                 # materials. Inspect the original once, keep unaffected outputs.
                 legacy[relative] = cached
+                reasons[relative] = 'textureLayoutChanged'
                 legacy_inputs[relative] = selected
                 count = Counter(i['key'] for i in items)
                 inferred[relative] = [(i['key'], i['file']) for i in items
@@ -808,8 +828,7 @@ def _build(request, hashes, pool):
                 continue
             if cached:
                 entry, file = cached
-                if fully_bound:
-                    entry['inputs'] = sorted(item['file'].relative_to(source).as_posix() for item in items)
+                entry['inputs'] = sorted(item['file'].relative_to(source).as_posix() for item in items)
                 reused.append(({**entry, 'source': original.relative_to(game.parent).as_posix(), 'assets': remembered_assets(relative)}, file))
                 if fully_bound:
                     for item in items:
@@ -855,7 +874,7 @@ def _build(request, hashes, pool):
                 loaded.append((relative, original, before_hash, selected))
             elif scoped:
                 removed.append({'source': original.relative_to(game.parent).as_posix(), 'sourceSha256': before_hash, 'logical': relative})
-        return loaded, reused, removed, fingerprints, matches
+        return loaded, reused, removed, fingerprints, matches, reasons
 
     # A full build can leave out a Mod the current game cannot take, with the
     # reason, so a game update never stops every other Mod.
@@ -865,7 +884,7 @@ def _build(request, hashes, pool):
     skipped, adapted, spared = {}, {}, set()
     while True:
         taken = [item for item in resources if item['mod'] not in skipped and item['file'] not in spared]
-        loaded, reused, removed, fingerprints, matches = plan(taken)
+        loaded, reused, removed, fingerprints, matches, reasons = plan(taken)
         unbound = [(file, records) for file, records in matches.items() if len(records) != 1]
         if not unbound:
             break
@@ -945,6 +964,7 @@ def _build(request, hashes, pool):
                 raise ValueError("Game resources changed during preparation")
             # Listed at once: a build that is stopped is continued from what it finished.
             if entry is not None:
+                hashes.written(entry.pop('_writtenStamp'), entry['replacementSha256'])
                 finished(entry)
             elif scoped:
                 item = tasks[index]
@@ -973,12 +993,17 @@ def _build(request, hashes, pool):
                     os.rmdir(directory)
                 except OSError:
                     pass  # It still holds bundles.
+            hashes.share_verified(stage / '.qaqr-verified.tsv')
         place(stage / "manifest.tsv", lambda temporary: temporary.write_text("\n".join(lines) + "\n", encoding="utf-8"))
         if partial:
             partial.close()
         if not in_place:
             stage.rename(output)
-        return {"success": True, **({"managedBindingsVersion": 1} if supplied is not None else {}), "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches), "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "adaptedMods": adapted_mods, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
+        return {"success": True, **({"managedBindingsVersion": 1} if supplied is not None else {}),
+                "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches),
+                "rebuildReasons": Counter(reasons[entry['logical']] for entry in built),
+                "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "adaptedMods": adapted_mods,
+                "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
         if partial:
             partial.close()

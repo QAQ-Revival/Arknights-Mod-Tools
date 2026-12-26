@@ -143,7 +143,8 @@ int wmain(int argc, wchar_t** argv) {
                 << ",\"verifiedFiles\":" << verified.files << ",\"verifiedBytes\":" << verified.bytes << ",\"gameStarted\":false}";
         } else {
             auto pid = launch(manifest, runtime, options);
-            std::cout << "{\"success\":true,\"pid\":" << pid << ",\"runtimePending\":true}";
+            std::cout << "{\"success\":true,\"pid\":" << pid << ",\"runtimePending\":true"
+                << ",\"verifiedFiles\":" << verified.files << ",\"verifiedBytes\":" << verified.bytes << "}";
         }
         return 0;
     } catch (const std::exception& error) {
