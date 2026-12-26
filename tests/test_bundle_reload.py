@@ -67,6 +67,21 @@ def spine_library(root, names):
 
 
 class ScopedReload(unittest.TestCase):
+    def test_import_probe_reads_managed_bindings_without_writing(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
+            root = Path(directory)
+            game, source, records, _, _ = spine_library(root, ('a',))
+            (source / '.qaqr-resources.json').unlink()
+            row = {'file': 'a.skel', 'target': 'a.skel', 'bundle': 'skinpack/retired.ab'}
+            request = dict(source=str(source), gamePath=str(game), dryRun=True, probeBindings={'bindings': [row]})
+            with patch('bundle_builder.bundle_records', records):
+                gone = build_bundles(request)
+                self.assertTrue(gone['probeBindingsRead'])
+                self.assertEqual(gone['skippedMods'][0]['missing'], ['a.skel'])
+                row['bundle'] = 'skinpack/a.ab'
+                self.assertFalse(build_bundles(request)['skippedMods'])
+                self.assertEqual([file.name for file in source.iterdir()], ['a.skel'])
+
     def test_renamed_deployments_keep_bundles_and_refresh_ownership_with_loose_files(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get('QAQR_TEST_TMP')) as directory:
             root = Path(directory)
@@ -86,6 +101,12 @@ class ScopedReload(unittest.TestCase):
             with patch('bundle_builder.bundle_records', records), patch('bundle_builder.UnityPy.load', lambda data: FakeEnv(json.loads(data))):
                 initial = build_bundles(request)
                 self.assertEqual(initial['rebuildReasons'], {'noEntry': 2})
+                stats = initial['buildStats']
+                self.assertEqual(stats['objects'], {'TextAsset': 2})
+                self.assertEqual(stats['enhancedTextures'], 0)
+                self.assertEqual(stats['originalBytes'], len(b'original aoriginal char_002_amiya'))
+                self.assertEqual(stats['outputBytes'], sum((output / b['replacement']).stat().st_size for b in initial['bundles']))
+                self.assertTrue(all('_stats' not in b for b in initial['bundles']))
                 (output / 'bundle-index.json').write_text(json.dumps({'schemaVersion': 1, 'bundles': initial['bundles']}))
                 (output / 'bundle-index.partial.jsonl').unlink()
                 rebuilt.clear()
@@ -93,6 +114,7 @@ class ScopedReload(unittest.TestCase):
                 loose.rename(source / 'other_id')
                 result = build_bundles(request)
                 self.assertEqual((result['reusedBundleCount'], result['rebuildReasons'], rebuilt), (2, {}, []))
+                self.assertEqual(result['buildStats'], dict(originalBytes=0, outputBytes=0, enhancedTextures=0, objects={}))
                 self.assertEqual(sorted(entry['inputs'] for entry in result['bundles']),
                                  [['new_id/a.skel'], ['other_id/char_002_amiya.skel']])
                 (source / 'new_id/a.skel').write_bytes(b'edited')

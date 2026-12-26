@@ -260,6 +260,7 @@ def build_one(task):
             del winners[identity(alpha)]
     direct_files = {str(f) for _, f in winners.values()}
     changed = []
+    enhanced_ids = set()
     expected = {}
     labels = {identity(r['object']): r['target'] for r in records}
     pages = model_pages(records, winners, identity)
@@ -297,8 +298,10 @@ def build_one(task):
         if oid in expected and expected[oid] != signature:
             raise ValueError('Conflicting separate alpha for ' + target)
         data.set_image(enhanced, target_format=TextureFormat.RGBA32)
-        if (ready or enhanced is not image) and data.m_TextureSettings.m_FilterMode == 0:
-            data.m_TextureSettings.m_FilterMode = 1
+        if ready or enhanced is not image:
+            enhanced_ids.add(oid)
+            if data.m_TextureSettings.m_FilterMode == 0:
+                data.m_TextureSettings.m_FilterMode = 1
         data.save()
         expected[oid] = signature
         changed.append(target)
@@ -377,6 +380,9 @@ def build_one(task):
     replacement = 'bundles/' + relative
     stamp = place(Path(task['stage']) / replacement, bundle=encoded)
     return {"source": task['sourcePath'], "replacement": replacement, "sourceSha256": task['beforeHash'], "replacementSha256": hashlib.sha256(encoded).hexdigest(), "_writtenStamp": stamp,
+            "_stats": {"originalBytes": original.stat().st_size, "outputBytes": len(encoded),
+                       "objects": Counter(checked_objects[oid].type.name for oid in expected),
+                       "enhancedTextures": len(enhanced_ids)},
             "textureLayout": 7, "quality": rule, "originalHD": bool(task.get('originalHD')), "resources": changed, "logical": relative, "inputs": sorted({file.relative_to(source).as_posix() for _, file in targets}),
             "inputFingerprint": task['inputFingerprint'], "assets": task['assets']}
 
@@ -570,7 +576,9 @@ def _build(request, hashes, pool):
         approved_pairs = {tuple(sorted((item['file'], item['sha256']) for item in pair)) for pair in deployment.get('approvedResourcePairs', [])}
         priority = {name: index for index, name in enumerate(deployment.get('modOrder', []))}
         inputs.sort(key=lambda file: (priority.get(file.relative_to(source).parts[0], -1), file.as_posix()))
-    bindings = read_bindings(source, max_manifests=10000, known=set(inputs), manifests=manifests)
+    # A disabled version's bindings live in the manager, before deployment creates its copies.
+    probe = request.get('probeBindings') if dry_run and not scoped and not deployed else None
+    bindings = read_bindings(source, max_manifests=10000, known=set(inputs), manifests=manifests, managed=probe)
     # Each top-level folder of a deployment is one Mod.
     excluded = request.get('excludeMods', [])
     if not isinstance(excluded, list) or len(excluded) > 10000 or any(not isinstance(value, str) for value in excluded):
@@ -906,7 +914,7 @@ def _build(request, hashes, pool):
     skipped_mods = [{**entry, 'missing': entry['missing'][:8], 'ambiguous': entry['ambiguous'][:8]} for entry in skipped.values()]
     adapted_mods = [{'mod': mod, 'left': names} for mod, names in adapted.items() if mod not in skipped]
     if dry_run:
-        return {'success': True, 'dryRun': True, 'gameVersion': game_version(roots), 'skippedMods': skipped_mods, 'adaptedMods': adapted_mods, 'resourceCount': len(matches), 'bundleCount': len(loaded) + len(reused)}
+        return {'success': True, 'dryRun': True, 'probeBindingsRead': probe is not None, 'gameVersion': game_version(roots), 'skippedMods': skipped_mods, 'adaptedMods': adapted_mods, 'resourceCount': len(matches), 'bundleCount': len(loaded) + len(reused)}
     in_place = not scoped
     if in_place:
         output.mkdir(parents=True, exist_ok=True)
@@ -958,12 +966,18 @@ def _build(request, hashes, pool):
                           'aliases': aliases.get(relative.casefold(), []), 'inputFingerprint': fingerprints[relative][0], 'assets': remembered_assets(relative)})
         if in_place and tasks:
             report('build', 0, len(tasks))
+        # Report only this build's work. Keep diagnostics out of the index and cache fingerprints.
+        totals = Counter(originalBytes=0, outputBytes=0, enhancedTextures=0)
+        object_types = Counter()
         def made(done, index, entry):
             # The game must not have changed under the build; its stamp tells without reading it again.
             if hash_file(Path(tasks[index]['original'])) != tasks[index]['beforeHash']:
                 raise ValueError("Game resources changed during preparation")
             # Listed at once: a build that is stopped is continued from what it finished.
             if entry is not None:
+                stats = entry.pop('_stats')
+                object_types.update(stats.pop('objects'))
+                totals.update(stats)
                 hashes.written(entry.pop('_writtenStamp'), entry['replacementSha256'])
                 finished(entry)
             elif scoped:
@@ -1002,6 +1016,7 @@ def _build(request, hashes, pool):
         return {"success": True, **({"managedBindingsVersion": 1} if supplied is not None else {}),
                 "bundleCount": len(bundles), "reusedBundleCount": len(reused), "resourceCount": len(matches),
                 "rebuildReasons": Counter(reasons[entry['logical']] for entry in built),
+                "buildStats": {**totals, "objects": object_types},
                 "bundles": bundles, "removedBundles": removed, "skippedMods": skipped_mods, "adaptedMods": adapted_mods,
                 "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
     except BaseException:
