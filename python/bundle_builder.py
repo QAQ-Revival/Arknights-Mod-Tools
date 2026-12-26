@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import lru_cache
 from itertools import chain, permutations
 from pathlib import Path, PurePosixPath
@@ -101,13 +101,11 @@ class Pool:
             self.executor = ProcessPoolExecutor(max_workers=build_workers(self.request, MAX_BUNDLES), initializer=_child_started)
         pending = {self.executor.submit(function, task): index for index, task in enumerate(tasks)}
         try:
-            while pending:
-                complete, _ = wait(pending, return_when=FIRST_EXCEPTION)
-                for future in complete:
-                    index = pending.pop(future)
-                    results[index] = future.result()
-                    if progress:
-                        progress(len(tasks) - len(pending), index, results[index])
+            for done, future in enumerate(as_completed(pending), 1):
+                index = pending.pop(future)
+                results[index] = future.result()
+                if progress:
+                    progress(done, index, results[index])
         except BaseException:
             for future in pending:
                 future.cancel()
