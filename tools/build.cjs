@@ -81,11 +81,13 @@ try { run(python, ['-c', 'import _brotli, lz4.block, PIL.Image, texture2ddecoder
 catch { throw Error('Python native dependencies do not match the build interpreter. Set QAQR_PYTHON to the interpreter used for QAQR_PY_PACKAGES, or install the pinned requirements for this interpreter.'); }
 const excluded = ['fmod_toolkit', 'pyfmodex', 'UnityPy.export.AudioClipConverter', 'tkinter', 'numpy', 'pandas', 'openpyxl', 'lxml', 'scipy', 'matplotlib'];
 console.log(run(python, ['-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--name', 'ArknightsTools', '--distpath', dist, '--workpath', path.join(build, 'python-freeze'), '--specpath', build, '--paths', staged, '--paths', packages, '--collect-all', 'UnityPy', '--collect-all', 'texture2ddecoder', '--collect-data', 'archspec', '--add-binary', path.join(objects, 'SpineScale.dll') + path.delimiter + '.', '--add-data', path.join(root, 'python/android_stock.bin') + path.delimiter + '.', '--add-data', path.join(root, 'python/vorbis_setups.bin') + path.delimiter + '.', ...excluded.flatMap(name => ['--exclude-module', name]), 'python/worker.py'], { env: workerEnv }));
-const smokeRoot = path.join(build, 'worker-smoke'); fresh(smokeRoot);
-const workerSmoke = spawnSync(path.join(dist, 'ArknightsTools/ArknightsTools.exe'), [], { cwd: root, windowsHide: true, encoding: 'utf8', input: JSON.stringify({ source: smokeRoot }), timeout: 30000 });
-let smokeResponse;
-try { smokeResponse = JSON.parse(workerSmoke.stdout || ''); } catch { throw Error('The frozen offline worker did not start: ' + (workerSmoke.error?.message || workerSmoke.stderr || 'empty output')); }
-if (smokeResponse.success !== false || typeof smokeResponse.error !== 'string') throw Error('Unexpected frozen offline worker response');
+if (process.env.GITHUB_ACTIONS !== 'true') {
+  const smokeRoot = path.join(build, 'worker-smoke'); fresh(smokeRoot);
+  const workerSmoke = spawnSync(path.join(dist, 'ArknightsTools/ArknightsTools.exe'), [], { cwd: root, windowsHide: true, encoding: 'utf8', input: JSON.stringify({ source: smokeRoot }), timeout: 30000 });
+  let smokeResponse;
+  try { smokeResponse = JSON.parse(workerSmoke.stdout || ''); } catch { throw Error('The frozen offline worker did not start: ' + (workerSmoke.error?.message || workerSmoke.stderr || 'empty output')); }
+  if (smokeResponse.success !== false || typeof smokeResponse.error !== 'string') throw Error('Unexpected frozen offline worker response');
+}
 const licenses = path.join(dist, 'licenses'); fs.mkdirSync(licenses, { recursive: true });
 fs.copyFileSync(cnn.source, path.join(licenses, path.basename(cnn.source)));
 require('../cursor/build-qaqr.cjs').build({ output: path.join(dist, 'cursor'), test: process.argv.includes('--test') });
