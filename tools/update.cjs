@@ -1,7 +1,7 @@
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 const root = path.resolve(__dirname, '..');
-const identity = ['-c', 'user.name=qaq-revival-publisher[bot]', '-c', 'user.email=338412940+qaq-revival-publisher[bot]@users.noreply.github.com', '-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'http.https://github.com/.extraheader='];
+const identity = ['-c', 'user.name=mira-publisher[bot]', '-c', 'user.email=338412940+mira-publisher[bot]@users.noreply.github.com', '-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'http.https://github.com/.extraheader='];
 const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 function git(args, cwd = root) {
   const result = spawnSync('git', [...identity, ...args], { cwd, env, windowsHide: true, encoding: 'utf8' });

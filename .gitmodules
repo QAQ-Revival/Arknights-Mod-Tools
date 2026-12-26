@@ -4,7 +4,7 @@
 	branch = master
 [submodule "vendor/UnityPy"]
 	path = vendor/UnityPy
-	url = https://github.com/QAQ-Revival/UnityPy.git
+	url = https://github.com/Mira-Tools/UnityPy.git
 	branch = master
 [submodule "vendor/Ark-Unpacker"]
 	path = vendor/Ark-Unpacker

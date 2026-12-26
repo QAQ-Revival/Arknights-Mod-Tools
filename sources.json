@@ -1,5 +1,5 @@
 {
-  "repository": "https://github.com/QAQ-Revival/Arknights-Mod-Tools",
+  "repository": "https://github.com/Mira-Tools/Arknights-Mod-Tools",
   "submoduleBranches": {
     "minhook": "master",
     "UnityPy": "master",
@@ -9,7 +9,7 @@
   "audioPolicy": "No FMOD SDK or runtime is included. The preview rewraps FMOD Vorbis clips as Ogg with the setup header table of python-fsb5 (MIT, python/vorbis_setups.bin); other FMOD codecs are not decoded. Existing WAV Mods are not supported by the experimental source loader.",
   "submoduleRepositories": {
     "minhook": "TsudaKageyu/minhook",
-    "UnityPy": "QAQ-Revival/UnityPy",
+    "UnityPy": "Mira-Tools/UnityPy",
     "Ark-Unpacker": "isHarryh/Ark-Unpacker"
   }
 }

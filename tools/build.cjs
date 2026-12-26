@@ -15,7 +15,7 @@ function fresh(directory) {
 }
 function hash(file) { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); }
 fs.mkdirSync(build, { recursive: true }); fs.mkdirSync(dist, { recursive: true });
-const bot = ['-c', 'user.name=qaq-revival-publisher[bot]', '-c', 'user.email=338412940+qaq-revival-publisher[bot]@users.noreply.github.com', '-c', 'credential.helper='];
+const bot = ['-c', 'user.name=mira-publisher[bot]', '-c', 'user.email=338412940+mira-publisher[bot]@users.noreply.github.com', '-c', 'credential.helper='];
 const dependencies = {};
 for (const name of ['minhook', 'UnityPy', 'Ark-Unpacker']) {
   const directory = path.join(root, 'vendor', name);
@@ -75,7 +75,7 @@ const staged = path.join(build, 'python'); fresh(staged);
 fs.cpSync(path.join(root, 'vendor/UnityPy/UnityPy'), path.join(staged, 'UnityPy'), { recursive: true });
 if (fs.readFileSync(path.join(staged, 'UnityPy/resources/lzma.tpk')).subarray(0, 42).toString().startsWith('version https://git-lfs.github.com/spec/')) throw Error('Fetch UnityPy Git LFS resources before building');
 const exportFile = path.join(staged, 'UnityPy/export/__init__.py');
-if (/AudioClipConverter/.test(fs.readFileSync(exportFile, 'utf8'))) throw Error('Use the reviewed QAQ-Revival/UnityPy fork with audio decoding excluded');
+if (/AudioClipConverter/.test(fs.readFileSync(exportFile, 'utf8'))) throw Error('Use the reviewed Mira-Tools/UnityPy fork with audio decoding excluded');
 const workerEnv = { ...process.env, PYTHONPATH: [staged, packages].join(path.delimiter), PYINSTALLER_CONFIG_DIR: path.join(root, '.cache/pyinstaller') };
 try { run(python, ['-c', 'import _brotli, lz4.block, PIL.Image, texture2ddecoder'], { env: workerEnv }); }
 catch { throw Error('Python native dependencies do not match the build interpreter. Set QAQR_PYTHON to the interpreter used for QAQR_PY_PACKAGES, or install the pinned requirements for this interpreter.'); }
