@@ -13,11 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-import UnityPy
 import stock
-from UnityPy.enums import CompressionFlags
-from UnityPy.export import Texture2DConverter
-from UnityPy.helpers import CompressionHelper
 from lz4ak import decompress_lz4ak
 from texture_pairs import companions, normalized, read_rgba, scaled, stock_effect, use_mask
 from pc_layout import CHARACTER, RESOURCE_MANIFEST, bundle_assets, character_hints, current_bundles, game_roots, logical_path, logical_stem, read_bindings, relative_path
@@ -44,8 +40,19 @@ def decompress_unity_lzma(data, size):
     return result
 
 
-CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
-CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZMA] = decompress_unity_lzma
+def _load_unity():
+    global UnityPy, CompressionFlags, Texture2DConverter, CompressionHelper
+    import UnityPy
+    from UnityPy.enums import CompressionFlags
+    from UnityPy.export import Texture2DConverter
+    from UnityPy.helpers import CompressionHelper
+    CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
+    CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZMA] = decompress_unity_lzma
+
+
+_SERVING = __name__ == "__main__" and "--serve" in sys.argv
+if not _SERVING:
+    _load_unity()
 
 
 def safe_name(name):
@@ -696,6 +703,17 @@ def serve():
     With --serve the worker answers one JSON line per request on stdin, in order, until stdin closes.
     A request may carry the manager's cacheKey of its source: the listing of that source is kept for
     the next requests (the few most recent), so writing an item does not read the source again."""
+    # Only the game manifest is needed to list operator parts. Let that request
+    # run while UnityPy prepares its generated classes for the first actual AB.
+    if _SERVING:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            _serve(pool.submit(_load_unity))
+    else:
+        _serve(None)
+
+
+def _serve(loading):
     import preview
     listings = {}
     game = None
@@ -709,6 +727,11 @@ def serve():
             if request.get("action") not in ("preview-index", "preview-extract", "preview-warm", "review-import", "operator-parts"):
                 raise ValueError("Only previews are served")
             with contextlib.redirect_stdout(sys.stderr):
+                catalogue = request["action"] == "operator-parts"
+                warm_originals = request["action"] == "preview-warm" and request.get("originals")
+                if loading is not None and not (catalogue or warm_originals):
+                    loading.result()
+                    loading = None
                 if "gameVersion" in request:
                     current = (request.get("gamePath"), request["gameVersion"])
                     if game is not None and current != game:
@@ -752,7 +775,7 @@ if __name__ == "__main__":
     # A large build makes bundles in processes of its own: they start as this program does.
     import multiprocessing
     multiprocessing.freeze_support()
-if __name__ == "__main__" and "--serve" in sys.argv:
+if _SERVING:
     serve()
 elif __name__ == "__main__":
     try:
