@@ -133,6 +133,30 @@ class LooseMod(unittest.TestCase):
         item, value = next(iter(result['results'].items()))
         self.assertEqual((self.output / item / value['image']).read_bytes(), (self.root / 'resources' / name).read_bytes())
 
+    def test_raw_and_enhanced_requests_reuse_a_listing_but_keep_their_own_pixels(self):
+        import io
+        import worker
+        from PIL import Image
+        name = 'illust_char_001_demo.png'
+        Image.new('RGBA', (128, 128), 'red').save(self.root / 'resources' / name)
+        answers = io.BytesIO()
+
+        def messages():
+            source = str(self.root)
+            yield json.dumps({'id': 1, 'request': dict(action='preview-index', cacheKey='demo', source=source)}).encode()
+            item = next(it['id'] for it in json.loads(answers.getvalue())['result']['items'] if it['name'] == name)
+            for i, enabled in enumerate([False, True, False], 2):
+                request = dict(action='preview-extract', cacheKey='demo' if enabled else 'demo-raw', source=source,
+                               output=str(self.output / str(i)), enhance=enabled, items=[item])
+                yield json.dumps({'id': i, 'request': request}).encode()
+
+        with patch.object(sys, 'stdin', SimpleNamespace(buffer=messages())), patch.object(sys, 'stdout', SimpleNamespace(buffer=answers)), \
+                patch('preview.Contents', wraps=preview.Contents) as opened:
+            worker.serve()
+        self.assertEqual(opened.call_count, 1)
+        sizes = [next(iter(json.loads(line)['result']['results'].values()))['width'] for line in answers.getvalue().splitlines()[1:]]
+        self.assertEqual(sizes, [128, 256, 128])
+
     def test_a_transient_missing_picture_leaves_no_finished_item(self):
         request = {'source': str(self.root), 'output': str(self.output)}
         contents = preview.Contents(request)

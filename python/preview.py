@@ -317,7 +317,9 @@ class Resource:
             data = self.obj.read()
             if data.m_Width * data.m_Height > MAX_PIXELS:
                 raise ValueError('Texture is too large')
-            picture = texture_picture(data).convert('RGBA')
+            picture = texture_picture(data)
+            if picture.mode != 'RGBA':
+                picture = picture.convert('RGBA')
         if self.alpha is not None and use_mask(picture, self.fallback_alpha):
             # Unity's split alpha keeps the alpha in the red channel of a second texture.
             alpha = self.alpha.picture().getchannel('R')
@@ -1110,6 +1112,7 @@ class Contents:
                         chibi=model_role in ('front', 'back', 'battle', 'build'))
                 save_png(rendered, out / name)
                 pages.append({'name': page['name'], 'image': name, 'width': page.get('width') or picture.width, 'height': page.get('height') or picture.height, 'origin': textures[index].origin, **({'straight': True} if straight else {})})
+                del picture, rendered  # Release both before decoding the next atlas page.
             for region in description['regions']:
                 regions.append({**region, 'page': region['page'] + base})
         sources = {'skeleton': parts['skeleton'].origin, 'atlas': parts['atlases'][0][0].origin}

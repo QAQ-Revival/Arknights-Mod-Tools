@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import unittest
+import hashlib
 import tempfile
 from unittest.mock import patch
 
@@ -13,6 +14,31 @@ import bundle_builder
 
 
 class TextureQuality(unittest.TestCase):
+    def test_large_page_fingerprints_preserve_invisible_colour_and_row_order(self):
+        for mode in ('RGB', 'RGBA', 'P'):
+            image = Image.new(mode, (1027, 1083))
+            if mode == 'P':
+                image.info['transparency'] = 1
+                image.putpalette([0, 0, 0, 127, 35, 232])
+            image.putpixel((1026, 1082), 1 if mode == 'P' else (5, 153, 87, 0)[:len(mode)])
+            expected = hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest()
+            self.assertEqual(stock.pixels(image), '1027x1083:' + expected)
+
+    def test_alpha_evidence_is_combined_across_strips(self):
+        image = Image.new('RGBA', (1024, 1024), (0, 0, 0, 255))
+        image.paste((0, 0, 0, 100), (0, 0, 25, 1))
+        image.paste((0, 0, 0, 100), (0, 1023, 25, 1024))
+        self.assertFalse(quality.has_straight_alpha(image))
+        image.putpixel((0, 0), (117, 0, 0, 100))
+        image.putpixel((0, 1023), (117, 0, 0, 100))
+        self.assertTrue(quality.has_straight_alpha(image))
+        # Most transparent pixels occur below the first strip.
+        image.paste((0, 0, 0, 0), (0, 0, 1024, 1024))
+        image.paste((9, 0, 0, 0), (0, 0, 1024, 10))
+        self.assertFalse(quality.has_straight_alpha(image))
+        image.paste((9, 0, 0, 0), (0, 1023, 1024, 1024))
+        self.assertTrue(quality.has_straight_alpha(image))
+
     def test_embedded_alpha_is_not_an_independent_sharpening_channel(self):
         if not quality._spine_kernel():
             self.skipTest('Run tools/build.cjs --scale-only to build the native upscaler')

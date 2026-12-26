@@ -68,6 +68,7 @@ def compare_original(signatures, records, logical):
             image = texture_image(record, bool(record.get('alphaObject')))
             if stock.pixels(image) != signature:
                 return None
+            del image
         elif record['kind'] != 'spine' or script(record) != signature:
             return None
     return 'pc'
@@ -108,7 +109,7 @@ def similar(source, other, kind, records):
             record = records.get(key)
             if not record or record['kind'] != 'texture' or record.get('alphaAmbiguous'):
                 return None
-            b = texture_image(record, bool(record.get('alphaObject'))).convert('RGBA')
+            b = texture_image(record, bool(record.get('alphaObject')))
             same_mask = False
         else:
             b = previews._page(peers[i])
@@ -117,6 +118,7 @@ def similar(source, other, kind, records):
         if not previews._match(a, b, same_mask, model):
             return None
         dims.append([b.size, a.size])
+        del a, b
     return dims or None
 
 

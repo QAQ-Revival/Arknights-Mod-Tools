@@ -8,7 +8,16 @@ from texture_pairs import normalized
 
 
 def pixels(image):
-    return f'{image.width}x{image.height}:' + hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest()
+    # The signature is the same sequence of top-down RGBA rows, including
+    # invisible RGB. Avoid two full-sized copies from Pillow's tobytes().
+    digest = hashlib.sha256()
+    rows = max(1, (256 * 1024) // max(1, image.width))
+    for top in range(0, image.height, rows):
+        strip = image if rows >= image.height else image.crop((0, top, image.width, min(top + rows, image.height)))
+        if strip.mode != 'RGBA':
+            strip = strip.convert('RGBA')
+        digest.update(strip.tobytes())
+    return f'{image.width}x{image.height}:' + digest.hexdigest()
 
 
 def key(bundle, name, signature):

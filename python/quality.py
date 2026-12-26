@@ -240,20 +240,31 @@ def has_straight_alpha(picture):
     illustrations and some battle chibis are straight. Measured on the game's own pages, the
     texels a premultiplied page leaves fully transparent are black (at most 0.07% carry colour
     above 8, compression noise), those of a straight page are not (16% to 99%)."""
-    r, g, b, a = picture.split()
-    transparent = a.point(lambda value: 255 if value == 0 else 0)
-    brightest = ImageChops.lighter(ImageChops.lighter(r, g), b)
-    coloured = brightest.point(lambda value: 255 if value > 8 else 0)
-    count = ImageChops.multiply(transparent, coloured).histogram()[255]
-    if count > transparent.histogram()[255] // 100:
-        return True
-    # Some exporters clear all fully transparent pixels on a straight-alpha
-    # page. Test the actual edges too: in PMA, RGB cannot exceed alpha.
-    # Ignore near-zero/opaque pixels and allow compression error as in AMR.
-    partial = a.point(lambda value: 255 if 17 <= value <= 239 else 0)
-    samples = partial.histogram()[255]
-    if samples < 50:
-        return False
-    excess = ImageChops.subtract(brightest, a)
-    over = sum(ImageChops.multiply(partial, excess).histogram()[17:])
-    return over * 25 >= samples
+    # Apply both thresholds to the entire page. Only the temporary channels
+    # and masks are local to a strip, including on multi-page illustrations.
+    transparent = coloured = samples = over = 0
+    rows = max(1, (256 * 1024) // max(1, picture.width))
+    for top in range(0, picture.height, rows):
+        bottom = min(top + rows, picture.height)
+        strip = picture if rows >= picture.height else picture.crop((0, top, picture.width, bottom))
+        r, g, b, a = strip.split()
+        hist = a.histogram()
+        partial = sum(hist[17:240])
+        if not hist[0] and not partial:
+            continue
+        brightest = ImageChops.lighter(ImageChops.lighter(r, g), b)
+        if hist[0]:
+            transparent += hist[0]
+            mask = a.point(lambda value: 255 if value == 0 else 0)
+            coloured += sum(brightest.histogram(mask=mask)[9:])
+            # Even if every remaining pixel is transparent black, the
+            # full-page ratio can no longer fall below the threshold.
+            if coloured > (transparent + (picture.height - bottom) * picture.width) // 100:
+                return True
+        # Some exporters clear all transparent pixels. Check the edges too:
+        # in PMA RGB cannot exceed alpha, apart from compression noise.
+        if partial:
+            samples += partial
+            mask = a.point(lambda value: 255 if 17 <= value <= 239 else 0)
+            over += sum(ImageChops.subtract(brightest, a).histogram(mask=mask)[17:])
+    return coloured > transparent // 100 or (samples >= 50 and over * 25 >= samples)

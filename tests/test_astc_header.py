@@ -3,6 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 from PIL import Image
@@ -42,7 +43,10 @@ class AstcFileHeader(unittest.TestCase):
 
     def test_picture_is_read_past_the_header(self):
         blocks = self.blocks()
-        plain = texture_picture(Texture(blocks, self.size)).convert('RGBA')
+        texture = Texture(blocks, self.size)
+        with patch.object(texture, 'get_image_data', wraps=texture.get_image_data) as read:
+            plain = texture_picture(texture).convert('RGBA')
+            read.assert_called_once()
         stored_as_file = Texture(header(self.size) + blocks, self.size)
         self.assertEqual(astc_file_header(stored_as_file.raw, *self.size), 16)
         self.assertEqual(texture_picture(stored_as_file).convert('RGBA').tobytes(), plain.tobytes())

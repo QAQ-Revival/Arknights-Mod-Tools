@@ -10,6 +10,24 @@ import import_review
 
 
 class ImportReview(unittest.TestCase):
+    def test_generated_texture_is_compared_without_reopening_its_own_png(self):
+        import worker
+        from types import SimpleNamespace
+        name = 'dyn_illust_char_123_test.png'
+        bundle = 'arts/dynchars/char_123_test.ab'
+        (self.root / 'test.ab').write_bytes(b'bundle')
+        image = Image.new('RGBA', (32, 32), (111, 78, 24, 0))
+        source = dict(bundle=bundle, target=name, kind='texture', asset=name, object=object())
+        base = dict(source, object=SimpleNamespace(read=lambda: SimpleNamespace(
+            m_Width=32, m_Height=32, image=image.copy())))
+        with patch('worker.current_records', return_value=([base], [], 'test')), \
+                patch('worker.bundle_records', return_value=([source], [], [13])), \
+                patch('worker.texture_image', return_value=image.copy()) as decode, \
+                patch('PIL.Image.open', side_effect=AssertionError('reopened generated PNG')):
+            result = worker.run(dict(source=str(self.root)))
+        self.assertEqual(result['plans'][0]['comparison'], 'identical')
+        decode.assert_called_once()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

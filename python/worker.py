@@ -378,15 +378,19 @@ def astc_file_header(raw, width, height):
 def texture_picture(data):
     """A texture's picture, read past a file header stored with its blocks."""
     raw = data.get_image_data()
-    header = astc_file_header(raw, data.m_Width, data.m_Height)
-    if not header:
+    if not raw:
         return data.image
+    header = astc_file_header(raw, data.m_Width, data.m_Height)
+    # The image property calls get_image_data again, rereading streamed
+    # textures from the resource file while the first copy is still live.
     reader = data.object_reader
-    return Texture2DConverter.parse_image_data(bytes(raw[header:]), data.m_Width, data.m_Height, data.m_TextureFormat, getattr(reader, 'version', (0, 0, 0, 0)), getattr(reader, 'platform', 0), getattr(data, 'm_PlatformBlob', None))
+    return Texture2DConverter.parse_image_data(raw[header:] if header else raw, data.m_Width, data.m_Height, data.m_TextureFormat, getattr(reader, 'version', (0, 0, 0, 0)), getattr(reader, 'platform', 0), getattr(data, 'm_PlatformBlob', None))
 
 
 def texture_image(record, merge_alpha=False):
-    image = texture_picture(record['object'].read()).convert('RGBA')
+    image = texture_picture(record['object'].read())
+    if image.mode != 'RGBA':
+        image = image.convert('RGBA')
     if merge_alpha:
         if record.get('alphaAmbiguous') or not record.get('alphaTransformCompatible', True):
             raise ValueError('Separate alpha uses ambiguous references or different UV transforms')
@@ -600,15 +604,13 @@ def run(request, *, payload_sink=None):
         bundle = current['bundle'] if current else item.get('bundle')
         relative = ('resources/' + hashlib.sha256(bundle.lower().encode()).hexdigest()[:16] + '/' if bundle else '') + safe_name(name)
         comparison = 'unknown'
+        generated = None
         if item["kind"] == "loose":
             if item.get('mergeMask'):
                 mask, inferred = item['mergeMask']
-                image = read_rgba(item['file'])
-                if use_mask(image, inferred):
-                    image.putalpha(scaled(read_rgba(mask).getchannel('R'), image.size))
-                stream = io.BytesIO()
-                image.save(stream, format='PNG')
-                data = stream.getvalue()
+                generated = read_rgba(item['file'])
+                if use_mask(generated, inferred):
+                    generated.putalpha(scaled(read_rgba(mask).getchannel('R'), generated.size))
                 warnings.append({'code': 'alphaMerged', 'file': mask.name, 'asset': name})
             else:
                 data = item["file"].read_bytes()
@@ -616,32 +618,35 @@ def run(request, *, payload_sink=None):
                 from PIL import Image
                 with Image.open(io.BytesIO(data)) as image:
                     image.verify()
+        elif item["kind"] == "texture":
+            generated = texture_image(item, merge_alpha)
+            if item.get('alphaResampling'):
+                warnings.append({'code': 'alphaResampled', 'file': item['source'], 'asset': item['asset'], **item['alphaResampling']})
+            if generated.width * generated.height > 64 * 1024 * 1024:
+                raise ValueError("Texture is too large")
         else:
-            obj = item["object"].read()
-            if item["kind"] == "texture":
-                image = texture_image(item, merge_alpha)
-                if item.get('alphaResampling'):
-                    warnings.append({'code': 'alphaResampled', 'file': item['source'], 'asset': item['asset'], **item['alphaResampling']})
-                if image.width * image.height > 64 * 1024 * 1024:
-                    raise ValueError("Texture is too large")
-                stream = io.BytesIO()
-                image.save(stream, format="PNG")
+            script = item["object"].read().m_Script
+            data = script.encode("utf-8", "surrogateescape") if isinstance(script, str) else bytes(script)
+        if generated is not None:
+            with io.BytesIO() as stream:
+                generated.save(stream, format='PNG')
                 data = stream.getvalue()
-            else:
-                script = obj.m_Script
-                data = script.encode("utf-8", "surrogateescape") if isinstance(script, str) else bytes(script)
         if current:
             baseline_object = current['object'].read()
             if current['kind'] == 'texture':
                 from PIL import Image
-                with Image.open(io.BytesIO(data)) as image:
+                # Newly encoded PNGs are lossless. Hash the existing pixels
+                # and release them before decoding the original counterpart.
+                with (generated if generated is not None else Image.open(io.BytesIO(data))) as image:
                     if image.width * image.height > 64 * 1024 * 1024:
                         raise ValueError('Texture is too large')
                     baseline_size = (baseline_object.m_Width, baseline_object.m_Height)
                     if image.size != baseline_size:
                         warnings.append({'code': 'dimensionsChanged', 'file': name, 'asset': f'{image.width}×{image.height} → {baseline_size[0]}×{baseline_size[1]}'})
                     signature = stock.pixels(image)
-                    comparison = 'identical' if image.size == baseline_size and signature == stock.pixels(baseline_object.image) else 'different'
+                    same_size = image.size == baseline_size
+                del image, generated
+                comparison = 'identical' if same_size and signature == stock.pixels(baseline_object.image) else 'different'
             else:
                 original = baseline_object.m_Script
                 original = original.encode('utf-8', 'surrogateescape') if isinstance(original, str) else bytes(original)
@@ -649,6 +654,7 @@ def run(request, *, payload_sink=None):
                 signature = hashlib.sha256(data).hexdigest()
             if comparison != 'identical' and stock.matches(logical_path(bundle), name, signature):
                 signatures[relative.casefold()] = True
+            del baseline_object
         key = relative.casefold()
         if key in payloads:
             if payloads[key][1] != data:
@@ -702,14 +708,21 @@ def serve():
                     # Disk results survive a Mod toggle. The readers in Contents
                     # capture absolute file paths, so they cannot follow a rename.
                     stamp = request.get("cacheKey")
+                    # HD changes only how an item is written. Both directories
+                    # can use the same parsed source in this serial worker.
+                    if stamp and request.get("enhance") is False:
+                        stamp = stamp.removesuffix("-raw")
                     key = (stamp, request.get("source")) if stamp else None
                     contents = listings.pop(key, None) if key else None
                     if contents is None:
+                        if key and len(listings) >= 3:
+                            # The maker closures refer back to their Contents.
+                            # Break that cycle before parsing the next bundle.
+                            listings.pop(next(iter(listings))).makers.clear()
                         contents = preview.Contents(request)
+                    contents.enhance = request.get("enhance") is not False
                     if key:
                         listings[key] = contents
-                        while len(listings) > 3:
-                            listings.pop(next(iter(listings)))
                     result = preview.index(request, contents) if request["action"] == "preview-index" else preview.extract(request, contents)
         except Exception as error:
             result = {"success": False, "error": str(error)[:1000]}
